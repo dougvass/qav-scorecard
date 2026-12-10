@@ -122,8 +122,26 @@ export async function POST(request: Request) {
     for (const sheetName of ordered) {
       const sheet = wb.Sheets[sheetName];
       if (!sheet?.["!ref"]) continue;
-      const maxScan = Math.min(XLSX.utils.decode_range(sheet["!ref"]).e.r, 40);
+      const ref = XLSX.utils.decode_range(sheet["!ref"]);
+      const maxScan = Math.min(ref.e.r, 40);
+      // Look at the top of the sheet ONCE before converting anything. Each
+      // probe below turns the whole sheet into rows, and a sheet with no QAV
+      // header used to be probed at all 41 candidate rows: a raw Market Index
+      // download, which has eight big sheets and no such header anywhere, took
+      // over twenty seconds to be told so. The test here is the one the probe
+      // applies — a "Code" heading and at least one QAV heading on the same
+      // row — so the rows it lets through are exactly the rows the probe would
+      // have stopped at.
+      const top = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+        header: 1, defval: null, blankrows: true,
+        range: { s: { r: 0, c: ref.s.c }, e: { r: maxScan, c: ref.e.c } },
+      });
+      const worthProbing = (row: unknown[] | undefined) => {
+        const cells = (row ?? []).map((c) => (c === null || c === undefined ? "" : String(c)));
+        return cells.some(isCode) && cells.some((h) => isPe(h) || isEquity(h) || isPeriod(h));
+      };
       for (let headerRow = 0; headerRow <= maxScan; headerRow++) {
+        if (!worthProbing(top[headerRow])) continue;
         const probe = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
           range: headerRow, defval: null,
         });

@@ -12,6 +12,7 @@ import { MarketCompany, MarketData, MarketEtf } from "@/lib/market-index";
 
 const COMPANY_SHEET = "All ASX Listed Companies";
 const ETF_SHEET = "ETFs";
+const COVER_SHEET = "Market Index";
 /** A workbook with fewer lines than this is not the Market Index list. */
 const MIN_COMPANIES = 500;
 
@@ -48,11 +49,18 @@ export function parseMarket(wb: XLSX.WorkBook): MarketData | null {
   const iSub = heads.indexOf("sub-industry");
   const iCap = heads.findIndex((h) => h.startsWith("market cap"));
 
-  // The workbook's date sits in the banner above the header.
-  let asOf: string | null = null;
-  for (let i = 0; i < header && !asOf; i++) {
-    for (const c of rows[i]) { asOf = isoDate(c); if (asOf) break; }
-  }
+  // The workbook's date. It is typed once, on the cover sheet; every other
+  // tab shows it with a FORMULA pointing there. In a download saved by Excel
+  // the formula carries its value, but the Phase 2 master is written by a
+  // tool that keeps formulas and drops their values, so the banner on this
+  // sheet reads as empty there. Hence the cover sheet first.
+  const firstDate = (grid: unknown[][], upTo: number): string | null => {
+    for (let i = 0; i < Math.min(grid.length, upTo); i++) {
+      for (const c of grid[i]) { const d = isoDate(c); if (d) return d; }
+    }
+    return null;
+  };
+  const asOf = firstDate(rowsOf(wb.Sheets[COVER_SHEET]), 12) ?? firstDate(rows, header);
 
   const companies: Record<string, MarketCompany> = {};
   for (const r of rows.slice(header + 1)) {
@@ -74,11 +82,22 @@ export function parseMarket(wb: XLSX.WorkBook): MarketData | null {
   // delisted — so a row counts only if its ticker is on the company list of
   // the same workbook. And a few rows have the fee one column along, or
   // written as words, so the fee is looked for rather than assumed.
+  //
+  // Being on the company list is not enough by itself: "ASIA" and "GOLD" are
+  // real fund codes AND words in the banner and in a section heading
+  // ("COMMODITIES | Gold"), and read that way they arrived as funds with the
+  // wrong name and no fee, shutting out their real rows further down. So a
+  // row counts only once the first table heading has been passed, and only if
+  // it has something in the fee, benchmark or description columns — which a
+  // section heading never does.
   const etfs: MarketEtf[] = [];
   const seen = new Set<string>();
+  let inTables = false;
   for (const r of rowsOf(wb.Sheets[ETF_SHEET])) {
     const name = text(r[0]);
     const code = text(r[1]).toUpperCase();
+    if (name.toLowerCase() === "etf" && code === "TICKER") { inTables = true; continue; }
+    if (!inTables || !text(r[2]) && !text(r[3]) && !text(r[4])) continue;
     if (!name || !/^[A-Z0-9]{3,6}$/.test(code) || seen.has(code) || !(code in companies)) continue;
     let mer: number | null = null;
     for (const c of [r[2], r[3], r[4]]) {
