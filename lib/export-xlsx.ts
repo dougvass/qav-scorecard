@@ -102,9 +102,12 @@ const COLUMNS: Column[] = [
   { header: "Red flags", width: 40, value: (s, _r, x) => redFlagSummary(x.redFlags[s.Code]).replace(/\n/g, "; ") },
   { header: "Score total", width: 10, format: "0", value: (s) => num(s.TotalScore) },
   { header: "Scores counted", width: 10, format: "0", value: (s) => num(s.Count) },
+  // "score" on every heading: three of the tests share a name with a column
+  // above (Sentiment, PCF, Div Yield), and two columns with one heading break
+  // Excel's filters and anything that looks a column up by name.
   ...SCORE_COL_META.map((m): Column => ({
-    header: m.label,
-    width: Math.max(9, m.label.length + 2),
+    header: `${m.label} score`,
+    width: Math.max(9, m.label.length + 8),
     format: "0",
     value: (s) => num(s[m.key]),
   })),
@@ -157,7 +160,7 @@ export async function exportScorecard(x: ExportInput): Promise<string> {
     ["Score columns", "One per test. An empty cell means the test was not assessed for that stock, which is different from a score of 0."],
     ["Total returns", "Price change plus dividends reinvested. Franking credits are not included."],
     [],
-    ...SCORE_COL_META.map((m): Cell[] => [m.label, m.description]),
+    ...SCORE_COL_META.map((m): Cell[] => [`${m.label} score`, m.description]),
   ];
   const wsNotes = XLSX.utils.aoa_to_sheet(notes);
   wsNotes["!cols"] = [{ wch: 24 }, { wch: 110 }];
