@@ -45,11 +45,11 @@ export function parseMarket(wb: XLSX.WorkBook): MarketData | null {
   // The header row is the one carrying both "Code" and "Company".
   let header = -1;
   for (let i = 0; i < Math.min(rows.length, 40); i++) {
-    const cells = rows[i].map((c) => text(c).toLowerCase());
+    const cells = (rows[i] ?? []).map((c) => text(c).toLowerCase());
     if (cells.includes("code") && cells.includes("company")) { header = i; break; }
   }
   if (header < 0) return null;
-  const heads = rows[header].map((c) => text(c).toLowerCase());
+  const heads = (rows[header] ?? []).map((c) => text(c).toLowerCase());
   const iCode = heads.indexOf("code");
   const iName = heads.indexOf("company");
   const iSub = heads.indexOf("sub-industry");
@@ -79,7 +79,7 @@ export function parseMarket(wb: XLSX.WorkBook): MarketData | null {
   // sheet reads as empty there. Hence the cover sheet first.
   const firstDate = (grid: unknown[][], upTo: number): string | null => {
     for (let i = 0; i < Math.min(grid.length, upTo); i++) {
-      for (const c of grid[i]) { const d = isoDate(c); if (d) return d; }
+      for (const c of grid[i] ?? []) { const d = isoDate(c); if (d) return d; }
     }
     return null;
   };
