@@ -33,7 +33,13 @@ function rowsOf(sheet: XLSX.WorkSheet | undefined): unknown[][] {
 }
 
 export function parseMarket(wb: XLSX.WorkBook): MarketData | null {
-  const rows = rowsOf(wb.Sheets[COMPANY_SHEET]);
+  const sheet = wb.Sheets[COMPANY_SHEET];
+  if (!sheet?.["!ref"]) return null;
+  // Blank rows kept, so that a row's place in this array is its place on the
+  // sheet: the test for "is this Market Index's own row" below looks a cell up
+  // by its address.
+  const origin = XLSX.utils.decode_range(sheet["!ref"]).s;
+  const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, blankrows: true, defval: null });
   if (!rows.length) return null;
 
   // The header row is the one carrying both "Code" and "Company".
@@ -48,6 +54,23 @@ export function parseMarket(wb: XLSX.WorkBook): MarketData | null {
   const iName = heads.indexOf("company");
   const iSub = heads.indexOf("sub-industry");
   const iCap = heads.findIndex((h) => h.startsWith("market cap"));
+  const iLink = heads.findIndex((h) => h.startsWith("link"));
+
+  // The Phase 2 master has rows Market Index never printed: a stock with
+  // Phase 2 data that the list does not carry (delisted, renamed, or on a
+  // temporary line) is given a row of its own so its data has somewhere to
+  // live. Such a row is a code, a name and three scores. Read as part of the
+  // list it would make a delisted company "listed" — and two delisted funds
+  // came back onto the ETF ranker that way. What tells them apart is the first
+  // column: every row Market Index prints has its "Link to Page" formula
+  // there, and an added row has nothing. (Not the price: eight genuine rows in
+  // the December 2026 download have no price.) A formula the master's writer
+  // saved without its value still counts — the cell is there.
+  const printedByMarketIndex = (rowIndex: number): boolean => {
+    if (iLink < 0) return true;
+    const cell = sheet[XLSX.utils.encode_cell({ r: origin.r + rowIndex, c: origin.c + iLink })] as XLSX.CellObject | undefined;
+    return !!cell && (!!cell.f || (cell.v !== undefined && cell.v !== null && String(cell.v).trim() !== ""));
+  };
 
   // The workbook's date. It is typed once, on the cover sheet; every other
   // tab shows it with a FORMULA pointing there. In a download saved by Excel
@@ -63,9 +86,11 @@ export function parseMarket(wb: XLSX.WorkBook): MarketData | null {
   const asOf = firstDate(rowsOf(wb.Sheets[COVER_SHEET]), 12) ?? firstDate(rows, header);
 
   const companies: Record<string, MarketCompany> = {};
-  for (const r of rows.slice(header + 1)) {
+  for (let i = header + 1; i < rows.length; i++) {
+    const r = rows[i] ?? [];
     const code = text(r[iCode]).toUpperCase();
     if (!/^[A-Z0-9]{2,6}$/.test(code) || code in companies) continue;
+    if (!printedByMarketIndex(i)) continue;
     const entry: MarketCompany = { n: text(r[iName]) };
     const sub = iSub >= 0 ? text(r[iSub]) : "";
     if (sub && sub.toUpperCase() !== "N/A") entry.s = sub;
