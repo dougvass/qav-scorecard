@@ -1,5 +1,13 @@
 /**
  * POST /api/phase2-xlsx
+ * POST /api/phase2-xlsx?market=1
+ *
+ * With `market=1` the answer is `{ kind, phase2, market }`: the Phase 2 scores
+ * as below (or null), and the company and ETF lists if the workbook is a Market
+ * Index one (lib/market-index.ts). That lets one upload button take either the
+ * Phase 2 master or a raw Market Index download: a raw download has no Phase 2
+ * columns, so `phase2` is null and the stored scores are left alone. Without
+ * the parameter the answer is the bare record it has always been.
  *
  * Accepts a QAV analysis workbook (.xlsx) as multipart/form-data.
  * Reads the "QAV_updated" sheet and extracts:
@@ -13,6 +21,7 @@
 
 import { NextResponse } from "next/server";
 import * as XLSX from "xlsx";
+import { parseMarket } from "@/lib/market-parse";
 
 interface Phase2Result {
   S_equity_inc: number | null;
@@ -62,6 +71,7 @@ function toIsoDate(v: unknown): string | null {
 
 export async function POST(request: Request) {
   try {
+    const wantMarket = new URL(request.url).searchParams.get("market") === "1";
     const formData = await request.formData();
     const file = formData.get("file") as File | null;
     if (!file) {
@@ -136,9 +146,16 @@ export async function POST(request: Request) {
     }
 
     if (!rows) {
+      // No Phase 2 columns anywhere. A raw Market Index download is exactly
+      // that, and is still worth reading for its company and ETF lists.
+      if (wantMarket) {
+        const market = parseMarket(wb);
+        if (market) return NextResponse.json({ kind: "market-index", phase2: null, market });
+      }
       return NextResponse.json(
-        { error: "No QAV data sheet found — expected a sheet with a 'Code' column plus " +
-                 "'PE Hi/Lo', 'Equity Increasing' or a last-reported date column" },
+        { error: "This is neither a Phase 2 workbook nor a Market Index download — expected a sheet " +
+                 "with a 'Code' column plus 'PE Hi/Lo', 'Equity Increasing' or a last-reported date " +
+                 "column, or Market Index's 'All ASX Listed Companies' sheet" },
         { status: 422 }
       );
     }
@@ -190,6 +207,9 @@ export async function POST(request: Request) {
       }
     }
 
+    if (wantMarket) {
+      return NextResponse.json({ kind: "master", phase2: results, market: parseMarket(wb) });
+    }
     return NextResponse.json(results);
   } catch (e) {
     return NextResponse.json(

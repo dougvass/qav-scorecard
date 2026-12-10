@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { ETFS, type EtfMeta } from "@/lib/etfs";
 import { LICS } from "@/lib/lics";
+import { loadMarket } from "@/lib/market-storage";
+import type { MarketEtf } from "@/lib/market-index";
 import { loadFundScores, type StoredFundScores } from "@/lib/fund-scores";
 
 // ── This page used to be its own site ────────────────────────────────────────
@@ -473,16 +475,45 @@ export default function Page() {
     };
   }, []);
 
-  // Funds the scorecard set aside from the Stock Doctor list that the bundled
-  // universe (ETFs and LICs) does not have.
+  // The ETF list from the last Market Index workbook uploaded on the Phase 2
+  // page (lib/market-index.ts). The bundled list is a snapshot: this is how a
+  // fund listed since, or a fee changed since, reaches the page without a
+  // code change. Read with the fund scores, and for the same reason — the
+  // upload happens in another tab.
+  const [marketEtfs, setMarketEtfs] = useState<Map<string, MarketEtf>>(new Map());
+  useEffect(() => {
+    const read = () => setMarketEtfs(new Map((loadMarket()?.etfs ?? []).map((e) => [e.code, e])));
+    read();
+    const onVisible = () => { if (document.visibilityState === "visible") read(); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("storage", read);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("storage", read);
+    };
+  }, []);
+
+  // Funds the bundled universe (ETFs and LICs) does not have: first the ones on
+  // the uploaded Market Index list, which come with a fee, then any others the
+  // scorecard set aside from the Stock Doctor list, which do not.
   const extras = useMemo<EtfMeta[]>(() => {
+    const out = new Map<string, EtfMeta>();
+    marketEtfs.forEach((e, code) => {
+      if (!BUNDLED.has(code)) out.set(code, { code, name: e.name, mer: e.mer });
+    });
     const data = fundScores?.data ?? {};
-    return Object.keys(data)
-      .filter((code) => data[code].isFund && !BUNDLED.has(code))
-      .sort()
-      .map((code) => ({ code, name: data[code].name, mer: null }));
-  }, [fundScores]);
-  const universe = useMemo(() => BASE_UNIVERSE.concat(extras), [extras]);
+    for (const code of Object.keys(data)) {
+      if (data[code].isFund && !BUNDLED.has(code) && !out.has(code)) out.set(code, { code, name: data[code].name, mer: null });
+    }
+    return Array.from(out.values()).sort((a, b) => a.code.localeCompare(b.code));
+  }, [fundScores, marketEtfs]);
+  // A bundled fund keeps its entry, but takes the uploaded list's fee where
+  // that list has one: Market Index is where the bundled fees came from, so
+  // its newer figure is the correction.
+  const universe = useMemo(() => BASE_UNIVERSE.map((e) => {
+    const m = marketEtfs.get(e.code);
+    return m && m.mer !== null && m.mer !== e.mer ? { ...e, mer: m.mer } : e;
+  }).concat(extras), [extras, marketEtfs]);
 
   // In the universe but not in the run on screen: the run predates them. That
   // is a fund newly in the Stock Doctor list — or, for a run remembered from
@@ -574,7 +605,9 @@ export default function Page() {
         qavScore: r.error ? null : compositeScore(sentiment, netYield),
         note: r.note ?? r.error ?? "",
         error: r.error,
-        fromQavList: !BUNDLED.has(e.code),
+        // Only a fund with no fee source at all: not bundled, and not on the
+        // uploaded Market Index list either.
+        fromQavList: !BUNDLED.has(e.code) && !marketEtfs.has(e.code),
       };
     });
 

@@ -69,6 +69,8 @@ import {
   EXPOSURE_STORAGE_KEY, StoredExposure, gateCommodity, stocksGovernedBy, parseReviewLines,
 } from "@/lib/revenue-exposure";
 import { loadExposure, saveExposure } from "@/lib/exposure-storage";
+import { MARKET_STORAGE_KEY, StoredMarket } from "@/lib/market-index";
+import { loadMarket } from "@/lib/market-storage";
 import {
   COMMODITIES,
   describeSellDistance,
@@ -83,6 +85,7 @@ import {
   isSetAsideFund,
   setAsideKind,
   isFundCode,
+  setUploadedEtfCodes,
   DEFAULT_CASH_RATE,
   DEFAULT_BORROWING_RATE,
   DEFAULT_RRR,
@@ -110,7 +113,9 @@ import {
   AlertTriangle,
   Lock,
   Cloud,
+  Download,
 } from "lucide-react";
+import { exportScorecard } from "@/lib/export-xlsx";
 
 /**
  * The 3PTL engine for STOCKS: the sequential walk built from Doug's own chart
@@ -855,6 +860,9 @@ export default function HomePage() {
   const [holdings, setHoldings] = useState<StoredHoldings>({ timestamp: null, codes: [] });
   const [holdingsChecking, setHoldingsChecking] = useState(false);
   const [exposure, setExposure] = useState<StoredExposure>({ timestamp: null, reviews: {} });
+  /** The Market Index company list (Phase 2 page upload) — names a holding the
+   *  Stock Doctor export does not carry. */
+  const [market, setMarket] = useState<StoredMarket | null>(null);
   const [redFlags, setRedFlags] = useState<StoredRedFlags | null>(null);
   const [redFlagChecking, setRedFlagChecking] = useState<{ done: number; total: number } | null>(null);
   /** Where each stock on the reporting-season hold is in its reporting cycle,
@@ -1021,6 +1029,7 @@ export default function HomePage() {
     loadCommoditiesFromStorage();
     setHoldings(loadHoldings());
     setExposure(loadExposure());
+    setMarket(loadMarket());
     readRedFlags();
     readReporting();
     readAsxFinancials();
@@ -1028,6 +1037,7 @@ export default function HomePage() {
     function onStorageChange(e: StorageEvent) {
       if (e.key === HOLDINGS_STORAGE_KEY)  setHoldings(loadHoldings());
       if (e.key === EXPOSURE_STORAGE_KEY)  setExposure(loadExposure());
+      if (e.key === MARKET_STORAGE_KEY)    setMarket(loadMarket());
       if (e.key === REDFLAG_STORAGE_KEY)   readRedFlags();
       if (e.key === ASX_FINANCIALS_STORAGE_KEY) readAsxFinancials();
       if (e.key === PHASE2_STORAGE_KEY)    loadPhase2FromStorage();
@@ -1228,6 +1238,10 @@ export default function HomePage() {
   ): number => {
     const parsed = parseStockDoctorText(text);
     if (parsed.length === 0) throw new Error("No stock rows found in CSV.");
+    // ETFs on the uploaded Market Index list count as funds too. Set here, not
+    // in an effect, so it is in force before the very first row is classified
+    // whichever order the page's effects happen to run in.
+    setUploadedEtfCodes((loadMarket()?.etfs ?? []).map((e) => e.code));
     // ETFs, funds and listed investment companies leave the data set HERE,
     // before anything is scored. The ETFs are ranked on the ETF page by total
     // return; on the scorecard they were only ever hidden, while still costing
@@ -1306,6 +1320,7 @@ export default function HomePage() {
     if (got(COMMODITY_STORAGE_KEY)) loadCommoditiesFromStorage();
     if (got(HOLDINGS_STORAGE_KEY))  setHoldings(loadHoldings());
     if (got(EXPOSURE_STORAGE_KEY))  setExposure(loadExposure());
+    if (got(MARKET_STORAGE_KEY))    setMarket(loadMarket());
     if (got(REDFLAG_STORAGE_KEY))   readRedFlags();
     if (got(ASX_FINANCIALS_STORAGE_KEY)) readAsxFinancials();
     if (got(CSV_STORAGE_KEY))       restoreCsv();
@@ -2067,6 +2082,25 @@ export default function HomePage() {
       return effectiveCommoditySentiment(commodityData, ck) === "Bearish" && !advisory;
     }).length;
   }, [holdings.codes, trendlineData, allStocks, commodityData, exposure]);
+
+  const [exporting, setExporting] = useState(false);
+  /** Download the buy list and the scorecard as an Excel workbook. */
+  const downloadExcel = useCallback(async () => {
+    if (!allStocks?.length) return;
+    setExporting(true);
+    setError(null);
+    try {
+      await exportScorecard({
+        buyList, all: allStocks, held: ownedCodes, redFlags: redFlagView,
+        csvName: fileName, csvLoadedAt: csvMeta?.loadedAt ?? null,
+        cashRate, iv1Rate, borrowingRate,
+      });
+    } catch (e) {
+      setError(e instanceof Error ? `Excel export: ${e.message}` : "The Excel export failed.");
+    } finally {
+      setExporting(false);
+    }
+  }, [allStocks, buyList, ownedCodes, redFlagView, fileName, csvMeta, cashRate, iv1Rate, borrowingRate]);
 
   /** Set or clear a manual 3PTL sentiment override for one stock. */
   const saveSentimentOverride = useCallback((code: string, value: SentimentOverride | null) => {
@@ -3167,6 +3201,16 @@ export default function HomePage() {
                 <TrendingUp className="w-4 h-4" />
                 Track record
               </button>
+              {/* The buy list and the whole scorecard as one Excel workbook. */}
+              <button
+                onClick={() => void downloadExcel()}
+                disabled={exporting || !allStocks?.length}
+                className="ml-auto flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-white border border-gray-300 text-gray-600 hover:bg-gray-50 disabled:opacity-50 transition-colors"
+                title="Download the buy list and the full scorecard as an Excel workbook, with every score column"
+              >
+                <Download className={`w-4 h-4 ${exporting ? "animate-pulse" : ""}`} />
+                {exporting ? "Preparing…" : "Export to Excel"}
+              </button>
             </div>
 
             <div className="flex flex-wrap gap-3 text-xs text-gray-500">
@@ -3183,6 +3227,7 @@ export default function HomePage() {
                 trendlineData={trendlineData}
                 commodities={commodityData}
                 exposure={exposure}
+                companies={market?.companies}
                 onSaveExposure={saveExposureLines}
                 signedIn={!!account?.signedIn}
                 onSave={saveHoldingCodes}

@@ -45,6 +45,7 @@ export const SYNCED_KEYS = [
   "qav_redflags_v1",
   "qav_asx_financials_v1",
   "qav_exposure_v1",
+  "qav_market_v1",
 ] as const;
 
 const SYNCED = new Set<string>(SYNCED_KEYS);

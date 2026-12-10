@@ -83,6 +83,23 @@ export function isEtfOrFund(stock: { Name: string; "Industry Group": string | nu
 const ETF_UNIVERSE: Set<string> = new Set(ETFS.map((e) => e.code));
 const LIC_CODES: Set<string> = new Set(LICS.map((l) => l.code));
 
+/**
+ * ETFs the bundled list does not have yet, from the last Market Index workbook
+ * uploaded (lib/market-index.ts). The bundled list is a snapshot; new funds
+ * list every month, and until one is known here a fund whose name does not say
+ * "ETF" or "Fund" would be scored as if it were a company.
+ */
+const UPLOADED_ETF_CODES: Set<string> = new Set();
+
+export function setUploadedEtfCodes(codes: Iterable<string>): void {
+  UPLOADED_ETF_CODES.clear();
+  for (const c of Array.from(codes)) UPLOADED_ETF_CODES.add(String(c).trim().toUpperCase());
+}
+
+function isEtfCode(code: string): boolean {
+  return ETF_UNIVERSE.has(code) || UPLOADED_ETF_CODES.has(code);
+}
+
 type Classifiable = { Code: string; Name: string; "Industry Group": string | number | null };
 
 function industryGroup(row: Classifiable): string {
@@ -120,7 +137,7 @@ function industryGroup(row: Classifiable): string {
 export function setAsideKind(row: Classifiable): "etf" | "lic" | null {
   const group = industryGroup(row);
   const code = String(row.Code).trim().toUpperCase();
-  if (group === "" && (ETF_UNIVERSE.has(code) || ETF_FUND_RE.test(String(row.Name)))) return "etf";
+  if (group === "" && (isEtfCode(code) || ETF_FUND_RE.test(String(row.Name)))) return "etf";
   if (LIC_CODES.has(code) && (group === "" || /financ/i.test(group))) return "lic";
   return null;
 }
@@ -130,7 +147,7 @@ export function setAsideKind(row: Classifiable): "etf" | "lic" | null {
  *  set aside. */
 export function isFundCode(code: string): boolean {
   const c = code.trim().toUpperCase();
-  return ETF_UNIVERSE.has(c) || LIC_CODES.has(c);
+  return isEtfCode(c) || LIC_CODES.has(c);
 }
 
 /** A row that is a fund or a LIC, not a business — see setAsideKind. */

@@ -31,6 +31,9 @@ interface Props {
   /** Reviewed revenue mixes — which commodity, if any, is the majority of a
    *  holding's revenue. See lib/revenue-exposure.ts. */
   exposure: StoredExposure | null;
+  /** The Market Index company list, for the name of a holding the Stock Doctor
+   *  export does not carry. */
+  companies?: Record<string, { n: string }>;
   /** Save the reviews from the editor's lines; returns the lines it could not read. */
   onSaveExposure: (text: string) => string[];
   /** Signed in to the server store — the alert job reads the holdings from there. */
@@ -51,7 +54,7 @@ const TONE: Record<string, string> = {
 const RANK: Record<string, number> = { Bearish: 0, Watch: 1, Josephine: 2, Bullish: 3 };
 
 export default function HoldingsPanel({
-  codes, allStocks, trendlineData, commodities, exposure, onSaveExposure, signedIn, onSave, onAdd, onCheckMissing, checking,
+  codes, allStocks, trendlineData, commodities, exposure, companies, onSaveExposure, signedIn, onSave, onAdd, onCheckMissing, checking,
 }: Props) {
   const [editing, setEditing] = useState(codes.length === 0);
   const [draft, setDraft] = useState(codes.join(", "));
@@ -261,7 +264,9 @@ export default function HoldingsPanel({
                     </a>
                   </td>
                   <td className="hidden md:table-cell px-3 py-2 text-gray-600 max-w-[220px] truncate">
-                    {r.stock?.Name ?? <span className="text-gray-400">not in the loaded CSV</span>}
+                    {r.stock?.Name ?? (companies?.[r.code]?.n
+                      ? <span title="Not in the loaded Stock Doctor export — name from the Market Index list">{companies[r.code].n}</span>
+                      : <span className="text-gray-400">not in the loaded CSV</span>)}
                   </td>
                   <td className="px-3 py-2">
                     {r.gated ? (
