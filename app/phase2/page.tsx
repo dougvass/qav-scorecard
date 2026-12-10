@@ -4,7 +4,7 @@ import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { BarChart2, FileSpreadsheet, Trash2, ArrowLeft, CheckCircle, Globe } from "lucide-react";
 import { PHASE2_STORAGE_KEY, Phase2Entry, StoredPhase2 } from "@/lib/phase2-storage";
-import { MARKET_STORAGE_KEY, MarketData, StoredMarket, isOrdinaryCode } from "@/lib/market-index";
+import { MARKET_STORAGE_KEY, MarketData, StoredMarket, isOrdinaryCode, isOlderList, listingCodes } from "@/lib/market-index";
 import { loadMarket, saveMarket } from "@/lib/market-storage";
 import { setSynced, removeSynced, authStatus, pushKey } from "@/lib/server-store";
 import { loadLocalHistory, type HistorySeries } from "@/lib/history-storage";
@@ -118,18 +118,30 @@ export default function Phase2Page() {
         market: MarketData | null;
       };
 
+      const FULL = "This browser could not store it — its storage is full or switched off. Nothing was changed.";
       const said: string[] = [];
       if (phase2) {
         const record: StoredPhase2 = { timestamp: new Date().toISOString(), source: file.name, data: phase2 };
-        setSynced(PHASE2_STORAGE_KEY, JSON.stringify(record));
+        if (!setSynced(PHASE2_STORAGE_KEY, JSON.stringify(record))) throw new Error(FULL);
         setStored(record);
         const scored = Object.values(phase2).filter((v) => v.S_pe_hi_lo !== null || v.S_equity_inc !== null).length;
         said.push(`${scored} stocks with Phase 2 scores stored`);
       }
+      let marketSaved = false;
       if (read) {
-        const saved = saveMarket(read, file.name);
-        setMarket(saved);
-        said.push(`Market Index list of ${longDate(saved.asOf)} stored (${Object.keys(saved.companies).length.toLocaleString()} listed lines, ${saved.etfs.length} ETFs)`);
+        const onFile = loadMarket();
+        if (isOlderList(read, onFile)) {
+          // The master sits on the Market Index download it was built on, so
+          // its list is usually older than the last download uploaded. Its
+          // Phase 2 scores are taken; the newer list stays.
+          said.push(`the Market Index list of ${longDate(onFile?.asOf)} was kept, as this workbook's list (${longDate(read.asOf)}) is older`);
+        } else {
+          const saved = saveMarket(read, file.name);
+          if (!saved) throw new Error(FULL);
+          setMarket(saved);
+          marketSaved = true;
+          said.push(`Market Index list of ${longDate(saved.asOf)} stored (${Object.keys(saved.companies).length.toLocaleString()} listed lines, ${saved.etfs.length} ETFs)`);
+        }
       }
       // A raw download carries no Phase 2 columns. Say so, or it looks as if
       // the scores had been replaced by nothing.
@@ -138,7 +150,7 @@ export default function Phase2Page() {
       // tab is often closed the moment the upload is done.
       await authStatus();
       if (phase2) void pushKey(PHASE2_STORAGE_KEY);
-      if (read) void pushKey(MARKET_STORAGE_KEY);
+      if (marketSaved) void pushKey(MARKET_STORAGE_KEY);
       setJustSaved(said.join(" · "));
       setTimeout(() => setJustSaved(null), 8000);
     } catch (e) {
@@ -363,7 +375,11 @@ function MarketCard({ market, phase2, inStockDoctor, held }: {
   const added = (changes?.added ?? []).filter(isOrdinaryCode)
     .sort((a, b) => (market.companies[b]?.m ?? 0) - (market.companies[a]?.m ?? 0));
   const otherAdded = (changes?.added.length ?? 0) - added.length;
-  const removed = (changes?.removed ?? []).filter(isOrdinaryCode);
+  // A share trading under its temporary deferred-settlement line (XXX as
+  // XXXDA) has not left the market. A comparison stored before that was
+  // understood still lists it as gone, so it is dropped here as well.
+  const stillListed = listingCodes(market.companies);
+  const removed = (changes?.removed ?? []).filter((c) => isOrdinaryCode(c) && !stillListed.has(c));
   const shown = showAll ? added : added.slice(0, 12);
   const haveCsv = inStockDoctor.size > 0;
   const missing = added.filter((c) => !inStockDoctor.has(c)).length;

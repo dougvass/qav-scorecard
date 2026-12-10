@@ -20,9 +20,13 @@
  *                      with the last gives the stocks NEW to the market — the
  *                      ones worth checking are in the Stock Doctor filter —
  *                      and the ones that have left it.
- *   the ETF list       the "ETFs" tab: new funds join the ETF & LIC ranker and
- *                      are set aside from the scorecard like the bundled ones,
- *                      and a fee that has changed is picked up.
+ *   the ETF list       the "ETFs" tab: new funds join the ETF & LIC ranker
+ *                      with the fee printed there, and are set aside from the
+ *                      scorecard like the bundled ones. A bundled fund KEEPS
+ *                      its bundled fee: the tab is not the fresher source
+ *                      (in December 2026 it still showed VEU at 0.08% against
+ *                      the 0.04% the bundle holds), so it only fills a fee
+ *                      the bundle lacks.
  *
  * A raw download carries no Phase 2 data, so uploading one leaves the stored
  * PE Hi/Lo and Equity scores exactly as they were.
@@ -86,22 +90,61 @@ export function isOrdinaryCode(code: string): boolean {
 }
 
 /**
+ * The code a line belongs to. Through a consolidation or a change of domicile
+ * a company's shares trade for a few weeks under a temporary line — XXX becomes
+ * XXXDA, "… Ordinary Deferred Settlement" — and then return to XXX. It is the
+ * same company throughout. Read as plain codes, XXX looks delisted in one
+ * month's list and newly listed in the next: seven of the 59 "no longer
+ * listed" between August and December 2026 were this (DDT, MEM, OMG, PWN, TTT,
+ * VHL, WZR), two of them stocks with Phase 2 data on file.
+ */
+export function listingCode(code: string, company?: MarketCompany): string {
+  const m = /^([A-Z0-9]{3})D[A-Z]$/.exec(code);
+  if (!m || !company) return code;
+  return /deferred settlement/i.test(company.n) && !/option/i.test(company.n) ? m[1] : code;
+}
+
+/** Every company in a list, by the code it belongs to. */
+export function listingCodes(companies: Record<string, MarketCompany>): Set<string> {
+  return new Set(Object.keys(companies).map((c) => listingCode(c, companies[c])));
+}
+
+/**
  * The company list against the one before it.
  *
  * A re-upload of the same workbook (same date) keeps the comparison it already
  * had: comparing a list with itself would wipe the "new since" answer the
- * moment the file was uploaded a second time. An OLDER workbook than the one
- * stored is compared too, but the result reads backwards, so the caller shows
- * the two dates.
+ * moment the file was uploaded a second time. An OLDER list never gets this
+ * far — see isOlderList.
  */
 export function marketChanges(previous: StoredMarket | null, next: MarketData): MarketChanges | null {
   if (!previous) return null;
   if (previous.asOf && next.asOf && previous.asOf === next.asOf) return previous.changes;
   const before = previous.companies;
   const after = next.companies;
+  // By the company a line belongs to, so a share passing through its
+  // deferred-settlement line is neither "gone" nor, a month later, "new".
+  const wasListed = listingCodes(before);
+  const isListed = listingCodes(after);
   return {
     since: previous.asOf,
-    added: Object.keys(after).filter((c) => !(c in before)).sort(),
-    removed: Object.keys(before).filter((c) => !(c in after)).sort(),
+    added: Object.keys(after).filter((c) => !(c in before) && !wasListed.has(listingCode(c, after[c]))).sort(),
+    removed: Object.keys(before).filter((c) => !(c in after) && !isListed.has(listingCode(c, before[c]))).sort(),
   };
+}
+
+/**
+ * Is this list older than the one already stored?
+ *
+ * An older list must not replace a newer one, and the case is not exotic: the
+ * Phase 2 master carries the Market Index list it was BUILT on, months old,
+ * and is the file uploaded most often. Stored blindly it would put the company
+ * list back to that date, turn the comparison round (the stocks that had left
+ * the market shown as "new", the new listings as "no longer listed"), and
+ * bring delisted funds back onto the ETF ranker. A list with no date at all is
+ * treated as older than any dated one.
+ */
+export function isOlderList(read: MarketData, stored: StoredMarket | null): boolean {
+  if (!stored?.asOf) return false;
+  return !read.asOf || read.asOf < stored.asOf;
 }

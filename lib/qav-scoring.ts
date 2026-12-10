@@ -93,7 +93,16 @@ const UPLOADED_ETF_CODES: Set<string> = new Set();
 
 export function setUploadedEtfCodes(codes: Iterable<string>): void {
   UPLOADED_ETF_CODES.clear();
-  for (const c of Array.from(codes)) UPLOADED_ETF_CODES.add(String(c).trim().toUpperCase());
+  for (const c of Array.from(codes)) {
+    const code = String(c).trim().toUpperCase();
+    // Never a three-character code. Those are what companies trade under, the
+    // ASX re-issues them, and Market Index keeps delisted funds on its ETF tab
+    // — so a dead fund's ticker handed to a new company would set that company
+    // aside before it was ever scored. For a code a company can hold, only the
+    // bundled list, which was checked against the ASX, may do that. Every fund
+    // the December 2026 upload added has four characters or more.
+    if (code.length !== 3) UPLOADED_ETF_CODES.add(code);
+  }
 }
 
 function isEtfCode(code: string): boolean {

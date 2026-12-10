@@ -477,9 +477,8 @@ export default function Page() {
 
   // The ETF list from the last Market Index workbook uploaded on the Phase 2
   // page (lib/market-index.ts). The bundled list is a snapshot: this is how a
-  // fund listed since, or a fee changed since, reaches the page without a
-  // code change. Read with the fund scores, and for the same reason — the
-  // upload happens in another tab.
+  // fund listed since reaches the page without a code change. Read with the
+  // fund scores, and for the same reason — the upload happens in another tab.
   const [marketEtfs, setMarketEtfs] = useState<Map<string, MarketEtf>>(new Map());
   useEffect(() => {
     const read = () => setMarketEtfs(new Map((loadMarket()?.etfs ?? []).map((e) => [e.code, e])));
@@ -507,12 +506,14 @@ export default function Page() {
     }
     return Array.from(out.values()).sort((a, b) => a.code.localeCompare(b.code));
   }, [fundScores, marketEtfs]);
-  // A bundled fund keeps its entry, but takes the uploaded list's fee where
-  // that list has one: Market Index is where the bundled fees came from, so
-  // its newer figure is the correction.
+  // A bundled fund keeps its entry AND its fee. The uploaded list only fills
+  // a fee the bundle does not have (most LICs): the workbook's ETF tab is not
+  // the fresher source — in December 2026 it still printed VEU at 0.08%, where
+  // the bundled 0.04% is the fund's current fee — so letting it overwrite
+  // would swap a right figure for a stale one.
   const universe = useMemo(() => BASE_UNIVERSE.map((e) => {
     const m = marketEtfs.get(e.code);
-    return m && m.mer !== null && m.mer !== e.mer ? { ...e, mer: m.mer } : e;
+    return m && m.mer !== null && e.mer === null ? { ...e, mer: m.mer } : e;
   }).concat(extras), [extras, marketEtfs]);
 
   // In the universe but not in the run on screen: the run predates them. That

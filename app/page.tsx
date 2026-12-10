@@ -1037,7 +1037,6 @@ export default function HomePage() {
     function onStorageChange(e: StorageEvent) {
       if (e.key === HOLDINGS_STORAGE_KEY)  setHoldings(loadHoldings());
       if (e.key === EXPOSURE_STORAGE_KEY)  setExposure(loadExposure());
-      if (e.key === MARKET_STORAGE_KEY)    setMarket(loadMarket());
       if (e.key === REDFLAG_STORAGE_KEY)   readRedFlags();
       if (e.key === ASX_FINANCIALS_STORAGE_KEY) readAsxFinancials();
       if (e.key === PHASE2_STORAGE_KEY)    loadPhase2FromStorage();
@@ -1282,16 +1281,37 @@ export default function HomePage() {
     } catch { /* a remembered CSV that no longer parses is skipped, not fatal */ }
   }, [ingestCsv]);
 
+  /** The rows on screen, for the one place that must read them from a listener. */
+  const rowsRef = useRef<{ raw: StockRow[]; funds: StockRow[] }>({ raw: [], funds: [] });
+  useEffect(() => { rowsRef.current = { raw: rawRows ?? [], funds: fundRows }; }, [rawRows, fundRows]);
+
+  /**
+   * A Market Index list arrived from the Phase 2 tab or from another device,
+   * AFTER the CSV here was sorted into stocks and funds. Its ETF codes change
+   * which rows are funds, so the split is redone — but only if some row would
+   * actually change sides, because re-reading the CSV also puts the view back
+   * on the buy list, and that should not happen for an upload that moved
+   * nothing.
+   */
+  const marketArrived = useCallback(() => {
+    const m = loadMarket();
+    setMarket(m);
+    setUploadedEtfCodes((m?.etfs ?? []).map((e) => e.code));
+    const { raw, funds } = rowsRef.current;
+    if (raw.some((r) => isSetAsideFund(r)) || funds.some((r) => !isSetAsideFund(r))) restoreCsv();
+  }, [restoreCsv]);
+
   // Reopen on the last CSV this browser loaded, and follow another tab if it
   // loads a newer one — the copy in localStorage is the single source of truth.
   useEffect(() => {
     restoreCsv();
     const onStorage = (e: StorageEvent) => {
       if (e.key === CSV_STORAGE_KEY && e.newValue) restoreCsv();
+      if (e.key === MARKET_STORAGE_KEY) marketArrived();
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, [restoreCsv]);
+  }, [restoreCsv, marketArrived]);
 
   /**
    * SERVER SYNC (lib/server-store.ts). Everything above reads localStorage, so
@@ -1320,13 +1340,13 @@ export default function HomePage() {
     if (got(COMMODITY_STORAGE_KEY)) loadCommoditiesFromStorage();
     if (got(HOLDINGS_STORAGE_KEY))  setHoldings(loadHoldings());
     if (got(EXPOSURE_STORAGE_KEY))  setExposure(loadExposure());
-    if (got(MARKET_STORAGE_KEY))    setMarket(loadMarket());
+    if (got(MARKET_STORAGE_KEY))    marketArrived();
     if (got(REDFLAG_STORAGE_KEY))   readRedFlags();
     if (got(ASX_FINANCIALS_STORAGE_KEY)) readAsxFinancials();
     if (got(CSV_STORAGE_KEY))       restoreCsv();
   // The loaders are plain functions that only call state setters.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [restoreCsv]);
+  }, [restoreCsv, marketArrived]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2093,14 +2113,14 @@ export default function HomePage() {
       await exportScorecard({
         buyList, all: allStocks, held: ownedCodes, redFlags: redFlagView,
         csvName: fileName, csvLoadedAt: csvMeta?.loadedAt ?? null,
-        cashRate, iv1Rate, borrowingRate,
+        cashRate, iv1Rate, borrowingRate, overrides: sentimentOverrides,
       });
     } catch (e) {
       setError(e instanceof Error ? `Excel export: ${e.message}` : "The Excel export failed.");
     } finally {
       setExporting(false);
     }
-  }, [allStocks, buyList, ownedCodes, redFlagView, fileName, csvMeta, cashRate, iv1Rate, borrowingRate]);
+  }, [allStocks, buyList, ownedCodes, redFlagView, fileName, csvMeta, cashRate, iv1Rate, borrowingRate, sentimentOverrides]);
 
   /** Set or clear a manual 3PTL sentiment override for one stock. */
   const saveSentimentOverride = useCallback((code: string, value: SentimentOverride | null) => {

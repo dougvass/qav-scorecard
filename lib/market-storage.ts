@@ -24,14 +24,17 @@ export function loadMarket(): StoredMarket | null {
   }
 }
 
-/** Store a freshly read workbook, noting what changed since the one before. */
-export function saveMarket(data: MarketData, source: string): StoredMarket {
+/**
+ * Store a freshly read workbook, noting what changed since the one before.
+ * Returns null if the browser refused the write (storage full or switched
+ * off), so the caller does not announce a save that did not happen.
+ */
+export function saveMarket(data: MarketData, source: string): StoredMarket | null {
   const stored: StoredMarket = {
     ...data,
     timestamp: new Date().toISOString(),
     source,
     changes: marketChanges(loadMarket(), data),
   };
-  setSynced(MARKET_STORAGE_KEY, JSON.stringify(stored));
-  return stored;
+  return setSynced(MARKET_STORAGE_KEY, JSON.stringify(stored)) ? stored : null;
 }

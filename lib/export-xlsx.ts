@@ -19,7 +19,7 @@
  * the page: it is several hundred kilobytes that most visits never need.
  */
 import { ScoredStock, SCORE_COL_META } from "./types";
-import { isJosephineDip } from "./sentiment-storage";
+import { isJosephineDip, StoredSentiments } from "./sentiment-storage";
 import { RedFlagEntry, redFlagSummary } from "./redflags";
 
 export interface ExportInput {
@@ -27,6 +27,8 @@ export interface ExportInput {
   all: ScoredStock[];
   held: Set<string>;
   redFlags: Record<string, RedFlagEntry>;
+  /** Sentiments set by hand on the scorecard. */
+  overrides: StoredSentiments;
   /** The Stock Doctor export on screen, and when it was loaded. */
   csvName: string | null;
   csvLoadedAt: string | null;
@@ -67,11 +69,16 @@ function sentiment(s: ScoredStock): string {
   return "";
 }
 
-/** Why the sentiment is what it is, where something other than the stock's own
- *  lines decided it. */
-function sentimentNote(s: ScoredStock): string {
+/**
+ * Why the sentiment is what it is, where something other than the stock's own
+ * lines decided it. A sentiment set by hand wins over the commodity rule and
+ * the falling-knife gate on the scorecard, so it has to win here: otherwise a
+ * stock he has set to Bullish is exported as "Bullish — Iron Ore is a sell".
+ */
+function sentimentNote(s: ScoredStock, x: ExportInput): string {
+  if (x.overrides[s.Code] !== undefined) return "set by hand";
   if (extra(s, "_commoditySell")) return `${String(extra(s, "_commodity") ?? "Commodity")} is a sell`;
-  if (extra(s, "_fallingKnife")) return String(extra(s, "_knifeNote") ?? "falling knife");
+  if (s.S_sentiment_long === -1 && extra(s, "_fallingKnife")) return String(extra(s, "_knifeNote") ?? "falling knife");
   return "";
 }
 
@@ -85,7 +92,7 @@ const COLUMNS: Column[] = [
   { header: "Quality", width: 9, format: "0.0%", value: (s) => num(s.Quality) },
   { header: "PCF", width: 8, format: "0.00", value: (s) => num(s.PCF) },
   { header: "Sentiment", width: 11, value: (s) => sentiment(s) },
-  { header: "Sentiment note", width: 30, value: (s) => sentimentNote(s) },
+  { header: "Sentiment note", width: 30, value: (s, _r, x) => sentimentNote(s, x) },
   { header: "Held", width: 6, value: (s, _r, x) => (x.held.has(s.Code) ? "Yes" : "") },
   { header: "IV1 ($)", width: 10, format: "0.00", value: (s) => num(s.IV1) },
   { header: "IV2 ($)", width: 10, format: "0.00", value: (s) => num(s.IV2) },
@@ -100,7 +107,9 @@ const COLUMNS: Column[] = [
   // Numbers older than six months put a stock on hold until it reports.
   { header: "On hold (old numbers)", width: 11, value: (s) => (extra(s, "_staleData") ? "Yes" : "") },
   { header: "Red flags", width: 40, value: (s, _r, x) => redFlagSummary(x.redFlags[s.Code]).replace(/\n/g, "; ") },
-  { header: "Score total", width: 10, format: "0", value: (s) => num(s.TotalScore) },
+  // No number format on the scores or their total: a Star Income stock scores
+  // a half, and a whole-number format shows 0.5 as 1 and 1.5 as 2.
+  { header: "Score total", width: 10, value: (s) => num(s.TotalScore) },
   { header: "Scores counted", width: 10, format: "0", value: (s) => num(s.Count) },
   // "score" on every heading: three of the tests share a name with a column
   // above (Sentiment, PCF, Div Yield), and two columns with one heading break
@@ -108,7 +117,6 @@ const COLUMNS: Column[] = [
   ...SCORE_COL_META.map((m): Column => ({
     header: `${m.label} score`,
     width: Math.max(9, m.label.length + 8),
-    format: "0",
     value: (s) => num(s[m.key]),
   })),
 ];
