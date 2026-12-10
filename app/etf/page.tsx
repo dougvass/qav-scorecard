@@ -745,13 +745,32 @@ export default function Page() {
           windows positive, and a shallower 5-year drawdown than {BENCHMARK}. Hover a score to see
           each check. It is <em>not</em> part of the rank.
         </p>
-        {extras.length > 0 && (
-          <p className="mt-1 text-xs text-gray-500">
-            {extras.length} fund{extras.length !== 1 ? "s" : ""} from your Stock Doctor list {extras.length !== 1 ? "are" : "is"} not
-            in this page&rsquo;s bundled universe and {extras.length !== 1 ? "are" : "is"} added to the
-            run: {extras.map((e) => e.code).join(", ")}.
-          </p>
-        )}
+        {/* Funds beyond the bundled universe, by where they came from: the two
+            sources differ in what they bring — the Market Index list has a fee,
+            the Stock Doctor list does not. */}
+        {(() => {
+          const fromMarket = extras.filter((e) => marketEtfs.has(e.code));
+          const fromList = extras.filter((e) => !marketEtfs.has(e.code));
+          const are = (n: number) => (n !== 1 ? "are" : "is");
+          return (
+            <>
+              {fromMarket.length > 0 && (
+                <p className="mt-1 text-xs text-gray-500">
+                  {fromMarket.length} fund{fromMarket.length !== 1 ? "s" : ""} on the Market Index list you uploaded{" "}
+                  {are(fromMarket.length)} newer than this page&rsquo;s bundled universe and {are(fromMarket.length)} added
+                  to the run, with the fee from that list: {fromMarket.map((e) => e.code).join(", ")}.
+                </p>
+              )}
+              {fromList.length > 0 && (
+                <p className="mt-1 text-xs text-gray-500">
+                  {fromList.length} fund{fromList.length !== 1 ? "s" : ""} from your Stock Doctor list {are(fromList.length)} not
+                  in this page&rsquo;s bundled universe and {are(fromList.length)} added to the
+                  run: {fromList.map((e) => e.code).join(", ")}.
+                </p>
+              )}
+            </>
+          );
+        })()}
       </header>
 
       <div className="mb-6 flex flex-wrap items-center gap-3">

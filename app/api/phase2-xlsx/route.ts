@@ -82,6 +82,21 @@ export async function POST(request: Request) {
     // cellDates so "Last Period Analysed" comes through as Date, not serial
     const wb = XLSX.read(new Uint8Array(buffer), { type: "array", cellDates: true });
 
+    // The scorecard's own Excel export (lib/export-xlsx.ts) is refused by
+    // name. Its sheets carry a "Code" column and score columns headed "PE Hi/Lo"
+    // and "Equity Inc", so the scan below would take it for a Phase 2 workbook
+    // and replace the stored history with the bare scores it holds — losing
+    // every stock's PE history and last-reported date for the sake of a file
+    // picked by mistake.
+    const exportMarker = wb.Sheets["Notes"]?.["A1"]?.v;
+    if (wb.SheetNames.includes("Scorecard") && String(exportMarker ?? "") === "QAV scorecard export") {
+      return NextResponse.json(
+        { error: "This is a scorecard export, not a Phase 2 workbook. Upload the Phase 2 workbook " +
+                 "or a Market Index download here." },
+        { status: 422 },
+      );
+    }
+
     // Locate the data sheet + header row. Two layouts are supported:
     //   • legacy QAV analysis workbook — sheet "QAV_updated", headers on row 36
     //     ("6. PE Hi/Lo", "7. Equity Inc", "Last Period Analysed")

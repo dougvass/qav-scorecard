@@ -135,6 +135,9 @@ export async function exportScorecard(x: ExportInput): Promise<string> {
   const all = x.all.slice().sort(byQav);
 
   const now = new Date();
+  // The first cell is a marker as well as a title: the Phase 2 upload route
+  // looks for it and refuses this file, which would otherwise pass for a
+  // Phase 2 workbook. Change the two together.
   const notes: Cell[][] = [
     ["QAV scorecard export"],
     [],
