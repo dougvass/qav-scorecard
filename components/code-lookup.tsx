@@ -407,23 +407,28 @@ function UnscoredView({
 
   return (
     <>
-      <div className="rounded-lg px-3 py-3 text-sm bg-amber-50 text-amber-900 border border-amber-200 space-y-1.5">
-        <p className="font-semibold">
-          {ctx.stocks ? `${code} isn't in your Stock Doctor list, so there's no QAV score yet.` : "No Stock Doctor list is loaded, so there's no QAV score yet."}
-        </p>
-        <p>
-          Eight checklist items need figures only Stock Doctor supplies: forecast EPS (growth/PE, IV2
-          and half IV2), Star Stock, Financial Health rating and trend, the consensus target and
-          directors&apos; holdings. Once Stock Doctor is back up, a whole-market export will let this
-          popup score any listed company.
-        </p>
-        {fundCode && (
+      {fundCode ? (
+        // A fund never gets a QAV, export or no export — say only that.
+        <div className="rounded-lg px-3 py-3 text-sm bg-gray-50 text-gray-700 border border-gray-200 space-y-1">
           <p>
-            {code} is on the fund and LIC list, which isn&apos;t scored on the checklist anyway — see the{" "}
-            <Link href="/etf" className="underline">ETFs &amp; LICs page</Link>.
+            <strong>{code}</strong> is on the fund and LIC list, so it isn&apos;t scored on the QAV
+            checklist. It is ranked on the{" "}
+            <Link href="/etf" className="text-indigo-600 underline hover:text-indigo-800">ETFs &amp; LICs page</Link>.
           </p>
-        )}
-      </div>
+        </div>
+      ) : (
+        <div className="rounded-lg px-3 py-3 text-sm bg-amber-50 text-amber-900 border border-amber-200 space-y-1.5">
+          <p className="font-semibold">
+            {ctx.stocks ? `${code} isn't in your Stock Doctor list, so there's no QAV score yet.` : "No Stock Doctor list is loaded, so there's no QAV score yet."}
+          </p>
+          <p>
+            Eight checklist items need figures only Stock Doctor supplies: forecast EPS (growth/PE, IV2
+            and half IV2), Star Stock, Financial Health rating and trend, the consensus target and
+            directors&apos; holdings. Once Stock Doctor is back up, a whole-market export will let this
+            popup score any listed company.
+          </p>
+        </div>
+      )}
 
       <dl className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm">
         <Fact label="ASX listing">
