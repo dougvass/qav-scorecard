@@ -3,7 +3,15 @@
  *
  *   GET  /api/history            -> { configured, data: { CODE: [points...] } }
  *   GET  /api/history?code=BOL   -> one stock's full series
+ *   GET  /api/history?range=1    -> { configured, first, last, rows } — the span held
+ *   GET  /api/history?from=2026-11-01&to=2026-11-30 -> that span only, as the first
  *   POST /api/history            -> upsert a snapshot: { date, rows: [...] }
+ *
+ * WHY THE SPANS. The whole table in one response grows by ~33K characters a
+ * snapshot day, and a Vercel function may answer with at most 4.5 MB — reached
+ * in spring 2027. The pages ask for `range` and then one month at a time
+ * (lib/history-storage.ts fetchServerHistory), so no single answer grows past a
+ * month. The plain GET is kept for any page still open on an older build.
  *
  * Backed by Postgres (the Vercel/Neon integration sets POSTGRES_URL). When no
  * connection string is present every route returns `configured: false` instead
@@ -84,12 +92,33 @@ export async function GET(request: Request) {
   if (!configured()) {
     return Response.json({ configured: false, data: {}, reason: "POSTGRES_URL not set" });
   }
-  const code = new URL(request.url).searchParams.get("code")?.trim().toUpperCase();
+  const sp = new URL(request.url).searchParams;
+  const code = sp.get("code")?.trim().toUpperCase();
+  const from = sp.get("from"), to = sp.get("to");
+  const DAY = /^\d{4}-\d{2}-\d{2}$/;
+  if ((from !== null || to !== null) && !(from && to && DAY.test(from) && DAY.test(to))) {
+    return Response.json({ configured: true, data: {}, error: "from and to must both be yyyy-mm-dd" }, { status: 400 });
+  }
   try {
     await ensureTable();
+    if (sp.get("range")) {
+      const r = await db().sql`SELECT MIN(snapshot_date) AS first, MAX(snapshot_date) AS last, COUNT(*) AS n
+                                 FROM qav_history`;
+      const row = r.rows[0] ?? {};
+      return Response.json({
+        configured: true,
+        first: row.first ? iso(row.first) : null,
+        last: row.last ? iso(row.last) : null,
+        rows: Number(row.n ?? 0),
+      });
+    }
     const res = code
       ? await db().sql`SELECT snapshot_date, code, qav, quality, pcf, sentiment, price
                          FROM qav_history WHERE code = ${code} ORDER BY snapshot_date`
+      : from && to
+      ? await db().sql`SELECT snapshot_date, code, qav, quality, pcf, sentiment, price
+                         FROM qav_history WHERE snapshot_date >= ${from} AND snapshot_date <= ${to}
+                         ORDER BY snapshot_date`
       : await db().sql`SELECT snapshot_date, code, qav, quality, pcf, sentiment, price
                          FROM qav_history ORDER BY snapshot_date`;
 

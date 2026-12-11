@@ -100,7 +100,7 @@ import {
 import { StockRow, ScoredStock } from "@/lib/types";
 import {
   HistorySeries, HistoryPoint, todayIso, mergeSeries,
-  loadLocalHistory, saveLocalHistory,
+  loadLocalHistory, saveLocalHistory, fetchServerHistory, pointKey, pointKeys,
 } from "@/lib/history-storage";
 import { UploadZone } from "@/components/upload-zone";
 import { SummaryStats } from "@/components/summary-stats";
@@ -889,6 +889,10 @@ export default function HomePage() {
   /** null = not yet known; false = no POSTGRES_URL, running on the local mirror only. */
   const [historyConfigured, setHistoryConfigured] = useState<boolean | null>(null);
   const snapshotTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** The history points the server is known to hold (pointKey), once every
+   *  month of it has loaded this visit; null until then. Only these may leave
+   *  the browser copy when they are over a month old (lib/history-storage). */
+  const historyOnServer = useRef<Set<string> | null>(null);
   const [showAll, setShowAll] = useState(false);
   /** Which view the table area is showing. "holdings" is the portfolio. */
   const [view, setView] = useState<"buy" | "all" | "holdings" | "record">("buy");
@@ -1151,14 +1155,22 @@ export default function HomePage() {
       setHistory(base);
 
       try {
-        const res = await fetch("/api/history");
-        if (!res.ok) return;
-        const json = await res.json() as { configured: boolean; data: HistorySeries };
-        setHistoryConfigured(json.configured);
-        if (json.configured) {
-          const merged = mergeSeries(base, json.data ?? {});   // server wins
+        // A month per request — see fetchServerHistory. Null: not reached.
+        const server = await fetchServerHistory();
+        if (!server) return;
+        setHistoryConfigured(server.configured);
+        if (server.configured) {
+          const merged = mergeSeries(base, server.data);   // server wins
           setHistory(merged);
-          saveLocalHistory(merged);
+          if (!server.complete) {
+            // A month did not arrive: keep the browser copy whole, and do not
+            // re-send what only looks missing.
+            saveLocalHistory(merged);
+            return;
+          }
+          const seen = pointKeys(server.data);
+          historyOnServer.current = seen;
+          saveLocalHistory(merged, seen);
           // Migrate anything the server has never seen. Without this, history
           // accumulated before the database existed (and the bundled seed)
           // would stay trapped in one browser forever.
@@ -1168,12 +1180,9 @@ export default function HomePage() {
           // from the seed, so the whole day counted as "seen" and codes present
           // only in the local mirror — single-point stocks the seed excludes —
           // were never pushed.
-          const seen = new Set<string>();
-          for (const [code, pts] of Object.entries(json.data ?? {}))
-            for (const p of pts) seen.add(`${code}|${p.d}`);
           const missing: Record<string, HistoryPoint[]> = {};
           for (const [code, pts] of Object.entries(merged)) {
-            const gap = pts.filter((p) => !seen.has(`${code}|${p.d}`));
+            const gap = pts.filter((p) => !seen.has(pointKey(code, p.d)));
             if (gap.length) missing[code] = gap;
           }
           const byDate: Record<string, { code: string; qav: number | null; quality: number | null;
@@ -1186,7 +1195,10 @@ export default function HomePage() {
             fetch("/api/history", {
               method: "POST", headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ date: d, rows }),
-            }).catch(() => {});
+            })
+              // Now held by the server, so a later save may let it age out here.
+              .then((r) => { if (r.ok) for (const row of rows) seen.add(pointKey(row.code, d)); })
+              .catch(() => {});
           }
         } else {
           saveLocalHistory(base);
@@ -1233,7 +1245,7 @@ export default function HomePage() {
       }
       setHistory((prev) => {
         const merged = mergeSeries(prev, todays);
-        saveLocalHistory(merged);
+        saveLocalHistory(merged, historyOnServer.current);
         return merged;
       });
 
@@ -1245,7 +1257,11 @@ export default function HomePage() {
         body: JSON.stringify({ date: d, rows }),
       })
         .then((r) => r.ok ? r.json() : null)
-        .then((j) => { if (j && typeof j.configured === "boolean") setHistoryConfigured(j.configured); })
+        .then((j) => {
+          if (j && typeof j.configured === "boolean") setHistoryConfigured(j.configured);
+          if (j?.configured && historyOnServer.current)
+            for (const r of rows) historyOnServer.current.add(pointKey(r.code, d));
+        })
         .catch(() => {});
     }, 2500);
   }, []);
