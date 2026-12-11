@@ -247,6 +247,13 @@ function enrichWithPhase2(stocks: ScoredStock[], phase2: Phase2Map): ScoredStock
     if (liveScore !== null) {
       enriched.S_pe_hi_lo = liveScore;
       (enriched as Record<string, unknown>)._peHiLoLive = 1;
+    } else if (!(isFinite(livePe) && livePe > 0)) {
+      // No current PE: the score is BLANK (Doug, 2026-08-29), whatever the
+      // workbook still holds. The stored score is only refreshed when the
+      // financials page is next scraped, so a company that lost its PE in
+      // between kept its old one — on 2026-12-11 AEL, BRK, GRR, HLS and PPE
+      // were each still counting a +2 "lowest PE" with no PE at all.
+      enriched.S_pe_hi_lo = null;
     }
     const gaps = [
       data.S_pe_hi_lo === null ? "PE Hi/Lo" : null,

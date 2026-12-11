@@ -216,24 +216,36 @@ function scorePeLtDy(row: StockRow): number | null {
   return pe <= dy ? 1 : null;
 }
 
-function scoreSpLtNeps(row: StockRow): number | null {
-  const sp = num(row["Share Price ($)"]);
+// Book value per share is compared EXACTLY, and "at or below" counts — the
+// published checklist (v26.3): Prc<Book = IF(price <= equity/shares, 1, ""),
+// Book+30% = IF(price <= equity/shares*1.3, 1, 0).
+//
+// Until 2026-12-11 both tests rounded book value to one decimal place (10c)
+// and used a strict "<". On a 10c stock that rounding is the whole answer:
+// AGD at 10.0c against a book of 11.0c failed both tests, because 11.0c
+// rounded to 10c; MEK at 8.9c against 6.8c passed both, because 6.8c rounded
+// to 10c. Nineteen stocks of the 10-Dec-2026 export scored differently.
+function bookPerShare(row: StockRow): number | null {
   const eq = num(row["Equity ($)"]);
   const shares = num(row["Shares Outstanding (M)"]);
-  if (sp === null || eq === null || shares === null || shares === 0) return null;
-  const neps = Math.round((eq / (shares * 1_000_000)) * 10) / 10;
-  return sp < neps ? 1 : null;
+  if (eq === null || shares === null || shares === 0) return null;
+  return eq / (shares * 1_000_000);
+}
+
+function scoreSpLtNeps(row: StockRow): number | null {
+  const sp = num(row["Share Price ($)"]);
+  const book = bookPerShare(row);
+  if (sp === null || book === null) return null;
+  return sp <= book ? 1 : null;
 }
 
 function scoreSpLt13Neps(row: StockRow): number {
   // Always scored 0 or 1 — Tony's "Is Price≤Book+30%?" returns 0 when condition
   // is not met, not blank. Missing equity data also = 0.
   const sp = num(row["Share Price ($)"]);
-  const eq = num(row["Equity ($)"]);
-  const shares = num(row["Shares Outstanding (M)"]);
-  if (sp === null || eq === null || shares === null || shares === 0) return 0;
-  const neps = Math.round((1.3 * eq / (shares * 1_000_000)) * 10) / 10;
-  return sp < neps ? 1 : 0;
+  const book = bookPerShare(row);
+  if (sp === null || book === null) return 0;
+  return sp <= 1.3 * book ? 1 : 0;
 }
 
 function scoreGepsOverPe(row: StockRow): number | null {
