@@ -730,6 +730,10 @@ function ScoreBreakdown({ stock, borrowingRate, phase2Loaded }: { stock: ScoredS
               subLabel = <span className="text-xs font-medium text-amber-600">✗ Fail · Spreadsheet</span>;
             } else if (val !== null && val < 0) {
               subLabel = <span className="text-xs font-medium text-red-500">✗ Worst · Spreadsheet</span>;
+            } else if (meta.key === "S_pe_hi_lo" && phase2Loaded && !(Number(stock.PE) > 0)) {
+              // Blank by rule, not missing: no current PE leaves PE Hi/Lo blank
+              // (enrichWithPhase2), even when the workbook still holds a score.
+              subLabel = <span className="text-xs text-gray-400">No current PE · blank</span>;
             } else if (phase2Loaded) {
               subLabel = <span className="text-xs text-gray-400">Not in spreadsheet</span>;
             } else {

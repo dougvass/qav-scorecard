@@ -44,7 +44,7 @@ export interface ScoreColumns {
   S_div_yield: number;               // AM — always 0 or 1 (no dividend = 0)
   S_pe_lt_dy: number | null;         // AN
   S_sp_lt_neps: number | null;       // AS
-  "S_sp_lt_1.3neps": number;         // AT — always 0 or 1 (price ≥ 1.3×NEPS = 0)
+  "S_sp_lt_1.3neps": number;         // AT — always 0 or 1 (price > 1.3×NEPS = 0)
   S_geps_pe: number | null;          // AU
   S_sp_lt_iv1: number | null;        // AX
   S_sp_lt_iv2: number | null;        // AY
@@ -92,8 +92,8 @@ export const SCORE_COL_META: ScoreColMeta[] = [
   { key: "S_pe_lt_dy",        label: "PE<DY",        description: "PE ≤ Div Yield → 1pt", phase: 0 },
   { key: "S_pe_hi_lo",        label: "PE Hi/Lo",     description: "PE at record low (6 readings): +2 lowest / 0 mid / −1 highest", phase: 2 },
   { key: "S_equity_inc",      label: "Equity Inc",   description: "Equity consistently increasing YoY → 1pt", phase: 2 },
-  { key: "S_sp_lt_neps",      label: "SP<NEPS",      description: "Share price below net equity per share", phase: 0 },
-  { key: "S_sp_lt_1.3neps",   label: "SP<1.3NEPS",   description: "Share price below 1.3× NEPS", phase: 0 },
+  { key: "S_sp_lt_neps",      label: "SP≤NEPS",      description: "Share price at or below net equity per share (exact, not rounded)", phase: 0 },
+  { key: "S_sp_lt_1.3neps",   label: "SP≤1.3NEPS",   description: "Share price at or below 1.3× NEPS (exact, not rounded)", phase: 0 },
   { key: "S_geps_pe",         label: "GEPS/PE",      description: "Earnings growth vs PE → 2/-1/0", phase: 0 },
   { key: "S_sp_lt_iv1",       label: "SP<IV1",       description: "Price below Intrinsic Value 1 (EPS/RRR)", phase: 0 },
   { key: "S_sp_lt_iv2",       label: "SP<IV2",       description: "Price below Intrinsic Value 2 (FEPS/hurdle)", phase: 0 },
