@@ -12,8 +12,8 @@
  *   1. The loaded Stock Doctor list. The popup shows the stock the table holds
  *      — the same object, so the same score, breakdown and markers, and a
  *      sentiment override made here is the one the table uses.
- *   2. A fund or LIC. These are set aside when the CSV is loaded and never
- *      scored on the checklist; they are ranked on /etf.
+ *   2. A fund or LIC — set aside when the CSV is loaded, or on the bundled
+ *      ETF / LIC lists. Never scored on the checklist; ranked on /etf.
  *   3. Anything else gets NO QAV score. Eight checklist items need figures only
  *      Stock Doctor supplies: forecast EPS feeds three (growth/PE, IV2, and IV2
  *      at half the price — IV1 is on REPORTED EPS), and Star Stock, Financial
@@ -31,6 +31,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import Link from "next/link";
 import { Search, X } from "lucide-react";
 import { ScoredStock, StockRow } from "@/lib/types";
@@ -84,6 +85,33 @@ function normalise(q: string): string {
 /** ASX codes are three to six letters and digits (PMGOLD and SGLLV are six and five). */
 const CODE_SHAPE = /^[A-Z0-9]{3,6}$/;
 
+/** Typed in code form ("BHP.AX", "ASX:BHP") rather than as a word that might be a name. */
+function typedAsCode(q: string): boolean {
+  return /^\s*ASX:/i.test(q) || /\.AX\s*$/i.test(q);
+}
+
+/**
+ * Read a 3PTL reading the way the table does (enrichWithTrendlines in
+ * app/page.tsx), so a code never shows one state here and another there.
+ *
+ *  - The engine's empty result is `sentiment "Josephine", note "insufficient
+ *    data"` — twelve monthly bars reach the engine, but fewer than twelve sit
+ *    inside its five-year window. That is NO chart, not the dip.
+ *  - Josephine means the dip only when the note says the price is below last
+ *    month's close; any other Josephine is between the lines, i.e. Watch.
+ *
+ * Returns null when there is no reading to show.
+ */
+function readSentiment(raw: string | null | undefined, note: string | null | undefined): TrendlineSentiment | null {
+  const n = (note ?? "").toLowerCase();
+  if (!raw || n === "insufficient data") return null;
+  const s = toStoredSentiment(raw);
+  if (s !== "Josephine") return s;
+  const dip = n.includes("↗") || /below last month(?:'s)? close/.test(n) ||
+    n.includes("josephine: positive") || n.includes("positive 3ptl");
+  return dip ? "Josephine" : "Watch";
+}
+
 const CHIP: Record<TrendlineSentiment, string> = {
   Bullish: "bg-green-100 text-green-800",
   Watch: "bg-sky-100 text-sky-800",
@@ -111,10 +139,20 @@ export function CodeLookup(props: CodeLookupProps) {
     return out.sort((a, b) => a.code.localeCompare(b.code));
   }, [props.stocks, props.funds]);
   const known = useMemo(() => new Set(options.map((o) => o.code)), [options]);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   function open(q: string) {
-    const n = q.trim();
-    if (n) setQuery(n);
+    // "ASX:" or ".AX" on its own is nothing typed.
+    if (normalise(q)) setQuery(q.trim());
+  }
+
+  function close() {
+    setQuery(null);
+    // Back to the field for the next code — on a desktop. On a phone that
+    // would bring the keyboard straight back up over the page.
+    if (typeof window !== "undefined" && window.matchMedia?.("(pointer: fine)").matches) {
+      inputRef.current?.focus();
+    }
   }
 
   return (
@@ -123,9 +161,10 @@ export function CodeLookup(props: CodeLookupProps) {
         role="search"
         onSubmit={(e) => { e.preventDefault(); open(text); }}
         className="flex items-center rounded-lg border border-gray-300 bg-white focus-within:ring-2 focus-within:ring-indigo-400"
-        title="Type any ASX code and press Enter for its QAV score"
+        title="Look up any ASX code: its QAV score, or why it has none"
       >
         <input
+          ref={inputRef}
           type="text"
           value={text}
           onChange={(e) => {
@@ -146,7 +185,9 @@ export function CodeLookup(props: CodeLookupProps) {
           autoComplete="off"
           spellCheck={false}
           enterKeyHint="search"
-          className="w-full sm:w-36 min-w-0 bg-transparent px-3 py-1.5 text-sm uppercase placeholder:normal-case placeholder-gray-400 focus:outline-none"
+          // 16px on a phone: iOS Safari zooms the page in on any smaller field
+          // it focuses, and the popup then opened wider than the screen.
+          className="w-full sm:w-36 min-w-0 bg-transparent px-3 py-1.5 text-base sm:text-sm uppercase placeholder:normal-case placeholder-gray-400 focus:outline-none"
         />
         <datalist id="qav-lookup-codes">
           {options.map((o) => <option key={o.code} value={o.code}>{o.name}</option>)}
@@ -159,13 +200,18 @@ export function CodeLookup(props: CodeLookupProps) {
           <Search className="w-4 h-4" />
         </button>
       </form>
-      {query !== null && (
+      {/* Into <body>, not the header: the header is sticky with its own
+          stacking order from tablet width up, which kept the popup beneath
+          the account panel and any table dropdown left open. It only exists
+          after he has typed something, so `document` is always there. */}
+      {query !== null && typeof document !== "undefined" && createPortal(
         <LookupDialog
           {...props}
           query={query}
           onPick={(code) => { setText(code); setQuery(code); }}
-          onClose={() => setQuery(null)}
-        />
+          onClose={close}
+        />,
+        document.body,
       )}
     </>
   );
@@ -196,18 +242,22 @@ function LookupDialog({
   }, []);
 
   const stock = ctx.stocks?.find((s) => s.Code.toUpperCase() === code) ?? null;
-  const fund = stock ? null : ctx.funds.find((r) => String(r.Code).trim().toUpperCase() === code) ?? null;
+  const fundRow = stock ? null : ctx.funds.find((r) => String(r.Code).trim().toUpperCase() === code) ?? null;
+  // A fund either way: set aside from this list, or on the bundled ETF / LIC
+  // lists (which is what decides it before any list is loaded).
+  const isFund = !stock && (!!fundRow || isFundCode(code));
   const listed = ctx.companies?.[code] ?? null;
-  const title = stock?.Name || (fund ? String(fund.Name ?? "") : "") || listed?.n || "";
+  const title = stock?.Name || (fundRow ? String(fundRow.Name ?? "") : "") || listed?.n || "";
 
-  // Nothing by that code: offer what it might have meant — a code starting
-  // with it, or a company whose name contains it.
+  // What it might have meant: a code starting with it, or a company whose
+  // name contains it. Not for a code typed as a code ("WGX.AX"), and not
+  // the code itself — "gold" is the GOLD fund AND part of many names.
+  const q = query.trim().toUpperCase();
+  const asCode = typedAsCode(query);
   const suggestions = useMemo(() => {
-    if (stock || fund || listed) return [];
-    const q = query.trim().toUpperCase();
-    if (q.length < 2) return [];
+    if (stock || asCode || q.length < 2) return [];
     const out: { code: string; name: string; scored: boolean }[] = [];
-    const seen = new Set<string>();
+    const seen = new Set<string>([code]);
     const consider = (c: string, n: string, scored: boolean) => {
       const cu = c.toUpperCase();
       if (seen.has(cu)) return;
@@ -220,18 +270,34 @@ function LookupDialog({
     for (const r of ctx.funds) consider(String(r.Code), String(r.Name ?? ""), false);
     for (const [c, m] of Object.entries(ctx.companies ?? {})) consider(c, m.n, false);
     return out.sort((a, b) => Number(b.scored) - Number(a.scored) || a.code.localeCompare(b.code)).slice(0, 12);
-  }, [stock, fund, listed, query, code, ctx.stocks, ctx.funds, ctx.companies]);
+  }, [stock, asCode, q, code, ctx.stocks, ctx.funds, ctx.companies]);
+  // Under a code's own reading, near matches only when the word could well be
+  // a name: four letters or more, or a code the ASX list does not know.
+  const showAlso = suggestions.length > 0 && (q.length >= 4 || !listed);
+
+  // Close on a tap of the backdrop — a CLICK, which iOS delivers, where a bare
+  // mousedown on a plain div it does not. But only when the press also began
+  // on the backdrop: a text selection dragged out of the dialog ends in a
+  // click on the backdrop too, and must not close it.
+  const downOnBackdrop = useRef<boolean | null>(null);
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-start sm:items-center justify-center bg-gray-900/40 p-3 sm:p-6"
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget; }}
+      onClick={(e) => {
+        const ok = e.target === e.currentTarget && downOnBackdrop.current !== false;
+        downOnBackdrop.current = null;
+        if (ok) onClose();
+      }}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="qav-lookup-title"
-        className="bg-white rounded-xl shadow-xl w-full max-w-4xl max-h-[92vh] overflow-y-auto"
+        // dvh, not vh: on a phone vh is the height with the browser's toolbar
+        // hidden, so the bottom of a long popup sat under the toolbar.
+        className="bg-white rounded-xl shadow-xl w-full max-w-4xl max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-3rem)] overflow-y-auto"
       >
         <div className="sticky top-0 z-10 bg-white border-b border-gray-100 px-4 sm:px-6 py-3 flex items-start gap-3">
           <div className="min-w-0 flex-1">
@@ -259,22 +325,19 @@ function LookupDialog({
         <div className="px-4 sm:px-6 py-4 space-y-4">
           {stock ? (
             <ScoredView stock={stock} {...ctx} />
-          ) : fund ? (
-            <FundView code={code} />
-          ) : CODE_SHAPE.test(code) ? (
-            // Shaped like a code: read it as one, and offer the near matches
-            // under it — "GOLD" is a code and also part of many names.
+          ) : isFund || CODE_SHAPE.test(code) ? (
+            // Read it as a code, and offer the near matches under it.
             <>
-              <UnscoredView code={code} listed={listed} {...ctx} />
-              {suggestions.length > 0 && (
+              {isFund ? <FundView code={code} /> : <UnscoredView code={code} listed={listed} {...ctx} />}
+              {showAlso && (
                 <Suggestions query={query.trim()} items={suggestions} onPick={onPick} also />
               )}
             </>
           ) : (
-            <Suggestions query={query.trim()} items={suggestions} onPick={onPick} />
+            <Suggestions query={query.trim()} items={suggestions} onPick={onPick} tooShort={q.length < 2} />
           )}
 
-          {(stock || fund || CODE_SHAPE.test(code)) && <ExternalLinks code={code} />}
+          {(stock || isFund || CODE_SHAPE.test(code)) && <ExternalLinks code={code} />}
         </div>
       </div>
     </div>
@@ -294,7 +357,9 @@ function ScoredView({ stock, ...ctx }: CodeLookupProps & { stock: ScoredStock })
           ? <>On the buy list — <strong>#{rank + 1}</strong> of {ctx.buyList.length}.</>
           : qav === null
           ? <>Not on the buy list: there is no QAV, because {stock.PCF === null || stock.PCF === 0 ? "price to cash flow can't be worked out (no operating cash flow figure)" : "no checklist item could be scored"}.</>
-          : <>Not on the buy list: a QAV of {qav.toFixed(1)} is under 10.</>}
+          // Two decimals: QAV is kept to two, and 9.97 to one place reads
+          // "a QAV of 10.0 is under 10".
+          : <>Not on the buy list: a QAV of {qav.toFixed(2)} is under 10.</>}
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -349,7 +414,7 @@ function FundView({ code }: { code: string }) {
 
 type Read3ptl =
   | { state: "loading" }
-  | { state: "none"; why: string }
+  | { state: "none"; why: string; retry: boolean }
   | {
       state: "ok"; sentiment: TrendlineSentiment; knife: boolean; price: number | null;
       perf: { r1y: number | null; r3y: number | null; r5y: number | null } | null; stored: boolean;
@@ -360,75 +425,94 @@ function UnscoredView({
   code, listed, ...ctx
 }: CodeLookupProps & { code: string; listed: MarketCompany | null }) {
   const p2 = ctx.phase2?.[code] ?? null;
-  const fundCode = isFundCode(code);
   const storedEntry = ctx.trendlines?.data[code];
   const [read, setRead] = useState<Read3ptl>({ state: "loading" });
+  /** Bumped by "Try again": always a live read, never the stored one. */
+  const [attempt, setAttempt] = useState(0);
 
   // The 3PTL: the stored run's reading when it already covers this code (a
-  // holding outside the list does), otherwise one live read of the chart. It
-  // is kept here only — a lookup never writes into the stored run.
+  // holding outside the list does), otherwise a live read of the chart. It is
+  // kept here only — a lookup never writes into the stored run.
   useEffect(() => {
-    if (storedEntry) {
-      setRead(storedEntry.unreadable || storedEntry.sentiment === null
-        ? { state: "none", why: storedEntry.note || "Under a year of price history, so no 3PTL yet." }
-        : { state: "ok", sentiment: storedEntry.sentiment, knife: !!storedEntry.knife, price: null, perf: storedEntry.perf ?? null, stored: true });
+    if (storedEntry && attempt === 0) {
+      const s = storedEntry.unreadable ? null : readSentiment(storedEntry.sentiment, storedEntry.note);
+      setRead(s === null
+        ? { state: "none", why: "Under a year of price history, so no 3PTL yet.", retry: false }
+        : { state: "ok", sentiment: s, knife: !!storedEntry.knife, price: null, perf: storedEntry.perf ?? null, stored: true });
       return;
     }
+    type Resp = {
+      sentiment?: string; note?: string; error?: string; months?: number; price?: number; knife?: boolean;
+      perf?: { r1y: number | null; r3y: number | null; r5y: number | null };
+    };
     const ctl = new AbortController();
+    const once = (): Promise<Resp> =>
+      fetch(`/api/trendline-v3?code=${encodeURIComponent(code)}`, { signal: ctl.signal })
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`error ${r.status}`))));
     setRead({ state: "loading" });
-    fetch(`/api/trendline-v3?code=${encodeURIComponent(code)}`, { signal: ctl.signal })
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`error ${r.status}`))))
-      .then((j: {
-        sentiment?: string; error?: string; months?: number; price?: number; knife?: boolean;
-        perf?: { r1y: number | null; r3y: number | null; r5y: number | null };
-      }) => {
-        if (j.error || !j.sentiment) {
+    (async () => {
+      try {
+        let j = await once();
+        // A Yahoo hiccup and a code with no prices both come back with no
+        // bars. One more try before saying anything — the full 3PTL run
+        // gives every unread code the same second chance.
+        if (j.error && !j.months) j = await once();
+        if (ctl.signal.aborted) return;
+        if (j.error && !j.months) {
           setRead({
-            state: "none",
-            why: !j.months
-              ? `Yahoo has no prices for ${code}.AX — check the code.`
-              : `Only ${j.months} month${j.months === 1 ? "" : "s"} of price history, so no 3PTL yet.`,
+            state: "none", retry: true,
+            why: listed
+              ? `Yahoo didn't return prices for ${code}.AX just now.`
+              : `No prices came back from Yahoo for ${code}.AX — the code may be wrong, or Yahoo may be busy.`,
+          });
+          return;
+        }
+        const s = j.error ? null : readSentiment(j.sentiment, j.note);
+        if (s === null) {
+          setRead({
+            state: "none", retry: false,
+            why: j.error && j.months
+              ? `Only ${j.months} month${j.months === 1 ? "" : "s"} of price history, so no 3PTL yet.`
+              : "Under a year of price history, so no 3PTL yet.",
           });
           return;
         }
         setRead({
-          state: "ok", sentiment: toStoredSentiment(j.sentiment), knife: j.knife === true,
+          state: "ok", sentiment: s, knife: j.knife === true,
           price: typeof j.price === "number" ? j.price : null, perf: j.perf ?? null, stored: false,
         });
-      })
-      .catch((e: unknown) => {
-        if ((e as { name?: string })?.name === "AbortError") return;
-        setRead({ state: "none", why: "The chart could not be read just now." });
-      });
+      } catch (e: unknown) {
+        if (ctl.signal.aborted || (e as { name?: string })?.name === "AbortError") return;
+        setRead({ state: "none", why: "The chart could not be read just now.", retry: true });
+      }
+    })();
     return () => ctl.abort();
-  }, [code, storedEntry]);
+    // `listed` only words the failure message; it must not trigger a re-read.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [code, storedEntry, attempt]);
 
   const notListed = !listed && !!ctx.companies && Object.keys(ctx.companies).length > 0;
 
   return (
     <>
-      {fundCode ? (
-        // A fund never gets a QAV, export or no export — say only that.
-        <div className="rounded-lg px-3 py-3 text-sm bg-gray-50 text-gray-700 border border-gray-200 space-y-1">
-          <p>
-            <strong>{code}</strong> is on the fund and LIC list, so it isn&apos;t scored on the QAV
-            checklist. It is ranked on the{" "}
-            <Link href="/etf" className="text-indigo-600 underline hover:text-indigo-800">ETFs &amp; LICs page</Link>.
-          </p>
-        </div>
-      ) : (
-        <div className="rounded-lg px-3 py-3 text-sm bg-amber-50 text-amber-900 border border-amber-200 space-y-1.5">
+      <div className="rounded-lg px-3 py-3 text-sm bg-amber-50 text-amber-900 border border-amber-200 space-y-1.5">
+        {ctx.stocks ? (
+          <>
+            <p className="font-semibold">{code} isn&apos;t in your Stock Doctor list, so there&apos;s no QAV score.</p>
+            <p>
+              Eight checklist items need figures only Stock Doctor supplies: forecast EPS (growth/PE,
+              IV2 and half IV2), Star Stock, Financial Health rating and trend, the consensus target
+              and directors&apos; holdings. A whole-market Stock Doctor export, once it is set up, will
+              let this popup score any listed company.
+            </p>
+          </>
+        ) : (
+          // No list at all: the fix is to load one, not to wait for anything.
           <p className="font-semibold">
-            {ctx.stocks ? `${code} isn't in your Stock Doctor list, so there's no QAV score yet.` : "No Stock Doctor list is loaded, so there's no QAV score yet."}
+            No Stock Doctor list is loaded. Load your CSV, or sign in to sync it, to see QAV scores.
           </p>
-          <p>
-            Eight checklist items need figures only Stock Doctor supplies: forecast EPS (growth/PE, IV2
-            and half IV2), Star Stock, Financial Health rating and trend, the consensus target and
-            directors&apos; holdings. Once Stock Doctor is back up, a whole-market export will let this
-            popup score any listed company.
-          </p>
-        </div>
-      )}
+        )}
+      </div>
 
       <dl className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm">
         <Fact label="ASX listing">
@@ -459,7 +543,17 @@ function UnscoredView({
           {read.state === "loading" ? (
             <span className="text-gray-400">Reading the chart…</span>
           ) : read.state === "none" ? (
-            <span className="text-gray-500">{read.why}</span>
+            <span className="text-gray-500">
+              {read.why}
+              {read.retry && (
+                <button
+                  onClick={() => setAttempt((n) => n + 1)}
+                  className="ml-1.5 text-indigo-600 underline hover:text-indigo-800"
+                >
+                  Try again
+                </button>
+              )}
+            </span>
           ) : (
             <>
               <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${CHIP[read.sentiment]}`}>
@@ -483,14 +577,19 @@ function UnscoredView({
 }
 
 function Suggestions({
-  query, items, onPick, also,
+  query, items, onPick, also, tooShort,
 }: {
   query: string;
   items: { code: string; name: string; scored: boolean }[];
   onPick: (code: string) => void;
   /** Shown under a code's own reading rather than instead of it. */
   also?: boolean;
+  /** One character: too little to search names with. */
+  tooShort?: boolean;
 }) {
+  if (tooShort) {
+    return <p className="text-sm text-gray-600">Type a code, or at least two letters of a name.</p>;
+  }
   if (!items.length) {
     return (
       <p className="text-sm text-gray-600">
