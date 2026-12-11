@@ -91,14 +91,16 @@ function typedAsCode(q: string): boolean {
 }
 
 /**
- * Read a 3PTL reading the way the table does (enrichWithTrendlines in
- * app/page.tsx), so a code never shows one state here and another there.
+ * Read a 3PTL reading for the popup.
  *
- *  - The engine's empty result is `sentiment "Josephine", note "insufficient
- *    data"` — twelve monthly bars reach the engine, but fewer than twelve sit
- *    inside its five-year window. That is NO chart, not the dip.
  *  - Josephine means the dip only when the note says the price is below last
- *    month's close; any other Josephine is between the lines, i.e. Watch.
+ *    month's close; any other Josephine is between the lines, i.e. Watch —
+ *    the table's rule (enrichWithTrendlines in app/page.tsx).
+ *  - The engine's empty result is `sentiment "Josephine", note "insufficient
+ *    data"`: twelve monthly bars reach the engine, but fewer than twelve sit
+ *    inside its five-year window. That is NO chart (Doug, 2026-11-14: under a
+ *    year of history is left unscored). The table's 3PTL run still stores it
+ *    as a Josephine and so shows Watch — a known gap, raised 2026-12-12.
  *
  * Returns null when there is no reading to show.
  */
