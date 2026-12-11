@@ -55,10 +55,12 @@ const ALLOWED_KEYS = new Set([
   "qav_asx_financials_v1",
   "qav_exposure_v1",
   "qav_market_v1",
+  "qav_sdmarket_v1",
+  "qav_lookup_history_v1",
 ]);
 
-/** Generous for the largest store (Phase 2 is ~0.5MB) and well under Vercel's
- *  4.5MB request limit. */
+/** Generous for the largest store (Stock Doctor's whole-market export is ~0.9MB
+ *  as JSON) and well under Vercel's 4.5MB request limit. */
 const MAX_VALUE_CHARS = 3_000_000;
 
 const NS = "main";

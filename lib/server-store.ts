@@ -46,6 +46,10 @@ export const SYNCED_KEYS = [
   "qav_asx_financials_v1",
   "qav_exposure_v1",
   "qav_market_v1",
+  // The lookup popup's own stores (components/code-lookup.tsx): Stock Doctor's
+  // whole-market export and the history reads made from it. Never the scorecard's.
+  "qav_sdmarket_v1",
+  "qav_lookup_history_v1",
 ] as const;
 
 const SYNCED = new Set<string>(SYNCED_KEYS);

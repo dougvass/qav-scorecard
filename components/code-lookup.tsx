@@ -12,22 +12,27 @@
  *   1. The loaded Stock Doctor list. The popup shows the stock the table holds
  *      — the same object, so the same score, breakdown and markers, and a
  *      sentiment override made here is the one the table uses.
- *   2. A fund or LIC — set aside when the CSV is loaded, or on the bundled
+ *   2. Stock Doctor's WHOLE-MARKET export (lib/sd-market-storage.ts), for a
+ *      company his checklist filter leaves out. Its row is scored by the page's
+ *      own chain (`scoreLookupRow`, app/page.tsx), so the rules are the
+ *      table's; what the stored runs lack for a code outside the list is
+ *      supplied here for that code only — a live 3PTL read, and PE / equity
+ *      history read from Stock Doctor on request ("Read history"). Nothing it
+ *      shows is written into the scorecard, its list, the buy list or the
+ *      history. A fund in the export goes to 3.
+ *   3. A fund or LIC — set aside when the CSV is loaded, or on the bundled
  *      ETF / LIC lists. Never scored on the checklist; ranked on /etf.
- *   3. Anything else gets NO QAV score. Eight checklist items need figures only
+ *   4. Anything else gets NO QAV score. Eight checklist items need figures only
  *      Stock Doctor supplies: forecast EPS feeds three (growth/PE, IV2, and IV2
  *      at half the price — IV1 is on REPORTED EPS), and Star Stock, Financial
  *      Health rating, its trend, the consensus target and directors' holdings
- *      one each. A score
- *      without them would be a different number from the one the table shows,
- *      so the popup gives what can be had without Stock Doctor — the Market
- *      Index listing, any Phase 2 workbook row, and a live 3PTL read — and
- *      says the score waits on Stock Doctor.
+ *      one each. A score without them would be a different number from the
+ *      one the table shows, so the popup gives what can be had without Stock
+ *      Doctor — the Market Index listing, any Phase 2 workbook row, and a live
+ *      3PTL read — and says what is missing.
  *
- * Agreed with Doug the same day, for when Stock Doctor is back up: a whole-
- * market export, scored as a lookup-only source between 1 and 2 (it must not
- * change the scorecard or its list), and a "Read history" button that fills
- * PE Hi/Lo and equity for a company the Phase 2 workbook does not hold.
+ * 2 was agreed with Doug the same day — "Yes, go with both once SD is back" —
+ * and built when it was, 2026-12-12.
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -35,16 +40,18 @@ import { createPortal } from "react-dom";
 import Link from "next/link";
 import { Search, X } from "lucide-react";
 import { ScoredStock, StockRow } from "@/lib/types";
-import { qavColor, isFundCode } from "@/lib/qav-scoring";
+import { qavColor, isFundCode, isSetAsideFund } from "@/lib/qav-scoring";
 import { ScoreBreakdown, SentimentBadge, CodeMarkers } from "@/components/stock-table";
 import { StoredSentiments, SentimentOverride } from "@/lib/sentiment-storage";
 import { RedFlagEntry } from "@/lib/redflags";
 import { ReportingStatus } from "@/lib/reporting";
 import { MarketCompany } from "@/lib/market-index";
 import {
-  StoredTrendlines, TrendlineSentiment, toStoredSentiment,
+  StoredTrendlines, TrendlineEntry, TrendlineSentiment, toStoredSentiment,
 } from "@/lib/trendline-storage";
 import { formatLoadedAt } from "@/lib/csv-storage";
+import type { Phase2Entry } from "@/lib/phase2-storage";
+import { StoredLookupHistory, HistoryRead, toPhase2Entry } from "@/lib/lookup-history-storage";
 
 /** The fields of a Phase 2 workbook row this popup reads. */
 type Phase2Row = {
@@ -75,6 +82,17 @@ export interface CodeLookupProps {
   reporting?: Record<string, ReportingStatus>;
   sentimentOverrides?: StoredSentiments;
   onSentimentOverride?: (code: string, value: SentimentOverride | null) => void;
+  /** Stock Doctor's whole-market export, parsed — lookups only. */
+  market?: { rows: StockRow[]; loadedAt: string } | null;
+  /** Score one row of it through the table's own chain (app/page.tsx). */
+  scoreLookupRow?: (row: StockRow, phase2: Phase2Entry | null, trend: TrendlineEntry | null) => ScoredStock;
+  /** PE / equity history read from Stock Doctor for codes outside the workbook. */
+  lookupHistory?: StoredLookupHistory | null;
+  /** The last failed history read per code, with when it failed. */
+  historyErrors?: Record<string, { error: string; at: string }>;
+  /** Ask for one company's history: through the listening Stock Doctor tab, or
+   *  by opening its financials page for the bookmark. */
+  onRequestHistory?: (code: string, opts?: { viaWindow?: boolean }) => Promise<"bridge" | "window" | "blocked">;
 }
 
 /** "bhp", "ASX:BHP" and "BHP.AX" all mean BHP. */
@@ -138,8 +156,10 @@ export function CodeLookup(props: CodeLookupProps) {
     };
     for (const s of props.stocks ?? []) add(s.Code, s.Name);
     for (const r of props.funds) add(String(r.Code), String(r.Name ?? ""));
+    // Then every other company Stock Doctor covers, once the whole market is in.
+    for (const r of props.market?.rows ?? []) add(String(r.Code), String(r.Name ?? ""));
     return out.sort((a, b) => a.code.localeCompare(b.code));
-  }, [props.stocks, props.funds]);
+  }, [props.stocks, props.funds, props.market]);
   const known = useMemo(() => new Set(options.map((o) => o.code)), [options]);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -245,11 +265,17 @@ function LookupDialog({
 
   const stock = ctx.stocks?.find((s) => s.Code.toUpperCase() === code) ?? null;
   const fundRow = stock ? null : ctx.funds.find((r) => String(r.Code).trim().toUpperCase() === code) ?? null;
-  // A fund either way: set aside from this list, or on the bundled ETF / LIC
-  // lists (which is what decides it before any list is loaded).
-  const isFund = !stock && (!!fundRow || isFundCode(code));
+  // Not in his list: Stock Doctor's whole-market export, if it has the code.
+  const marketRow = stock || fundRow
+    ? null
+    : ctx.market?.rows.find((r) => String(r.Code).trim().toUpperCase() === code) ?? null;
+  // A fund either way: set aside from this list, in the whole market as one,
+  // or on the bundled ETF / LIC lists (which decide it before any list is loaded).
+  const isFund = !stock && (!!fundRow || (marketRow ? isSetAsideFund(marketRow) : isFundCode(code)));
+  const marketStock = marketRow && !isFund ? marketRow : null;
   const listed = ctx.companies?.[code] ?? null;
-  const title = stock?.Name || (fundRow ? String(fundRow.Name ?? "") : "") || listed?.n || "";
+  const title = stock?.Name || (fundRow ? String(fundRow.Name ?? "") : "") ||
+    (marketRow ? String(marketRow.Name ?? "") : "") || listed?.n || "";
 
   // What it might have meant: a code starting with it, or a company whose
   // name contains it. Not for a code typed as a code ("WGX.AX"), and not
@@ -270,9 +296,10 @@ function LookupDialog({
     };
     for (const s of ctx.stocks ?? []) consider(s.Code, s.Name, true);
     for (const r of ctx.funds) consider(String(r.Code), String(r.Name ?? ""), false);
+    for (const r of ctx.market?.rows ?? []) consider(String(r.Code), String(r.Name ?? ""), false);
     for (const [c, m] of Object.entries(ctx.companies ?? {})) consider(c, m.n, false);
     return out.sort((a, b) => Number(b.scored) - Number(a.scored) || a.code.localeCompare(b.code)).slice(0, 12);
-  }, [stock, asCode, q, code, ctx.stocks, ctx.funds, ctx.companies]);
+  }, [stock, asCode, q, code, ctx.stocks, ctx.funds, ctx.market, ctx.companies]);
   // Under a code's own reading, near matches only when the word could well be
   // a name: four letters or more, or a code the ASX list does not know.
   const showAlso = suggestions.length > 0 && (q.length >= 4 || !listed);
@@ -310,8 +337,8 @@ function LookupDialog({
                 <CodeMarkers stock={stock} redFlags={ctx.redFlags} ownedCodes={ctx.ownedCodes} reporting={ctx.reporting} />
               )}
             </h2>
-            {(stock?.["Industry Group"] || listed?.s) && (
-              <p className="text-xs text-gray-500 mt-0.5">{stock?.["Industry Group"] || listed?.s}</p>
+            {(stock?.["Industry Group"] || marketRow?.["Industry Group"] || listed?.s) && (
+              <p className="text-xs text-gray-500 mt-0.5">{stock?.["Industry Group"] || marketRow?.["Industry Group"] || listed?.s}</p>
             )}
           </div>
           <button
@@ -327,6 +354,8 @@ function LookupDialog({
         <div className="px-4 sm:px-6 py-4 space-y-4">
           {stock ? (
             <ScoredView stock={stock} {...ctx} />
+          ) : marketStock && ctx.scoreLookupRow ? (
+            <MarketScoredView row={marketStock} {...ctx} />
           ) : isFund || CODE_SHAPE.test(code) ? (
             // Read it as a code, and offer the near matches under it.
             <>
@@ -339,7 +368,7 @@ function LookupDialog({
             <Suggestions query={query.trim()} items={suggestions} onPick={onPick} tooShort={q.length < 2} />
           )}
 
-          {(stock || isFund || CODE_SHAPE.test(code)) && <ExternalLinks code={code} />}
+          {(stock || marketRow || isFund || CODE_SHAPE.test(code)) && <ExternalLinks code={code} />}
         </div>
       </div>
     </div>
@@ -422,36 +451,59 @@ type Read3ptl =
       perf: { r1y: number | null; r3y: number | null; r5y: number | null } | null; stored: boolean;
     };
 
-/** Not in the list: no QAV, and what can be shown without Stock Doctor. */
-function UnscoredView({
-  code, listed, ...ctx
-}: CodeLookupProps & { code: string; listed: MarketCompany | null }) {
-  const p2 = ctx.phase2?.[code] ?? null;
-  const storedEntry = ctx.trendlines?.data[code];
+/** One chart read, for showing (`read`) and for scoring (`entry`). */
+interface Chart {
+  read: Read3ptl;
+  /**
+   * The 3PTL entry to score a whole-market row with, built exactly as the
+   * page's 3PTL run builds one (runTrendlines in app/page.tsx): the engine's
+   * sentiment and note, the month of the latest BUY event, the knife and the
+   * returns. null = the stored run already covers the code, so the page's own
+   * copy is used. "pending" = still reading.
+   *
+   * One difference from the run, on purpose: the engine's "insufficient data"
+   * Josephine (fewer than twelve bars inside its five-year window) is scored
+   * as NO chart, per Doug's 2026-11-14 rule that under a year of history is
+   * left unscored. The run still stores it as a Josephine, which the table
+   * shows as Watch — the gap noted on readSentiment above.
+   */
+  entry: TrendlineEntry | null | "pending";
+  retry: () => void;
+}
+
+/**
+ * The 3PTL for a code: the stored run's reading when it already covers this
+ * code (a holding outside the list does), otherwise a live read of the chart.
+ * Kept in the popup only — a lookup never writes into the stored run.
+ */
+function useChart(code: string, storedEntry: TrendlineEntry | undefined, listed: boolean): Chart {
   const [read, setRead] = useState<Read3ptl>({ state: "loading" });
+  const [entry, setEntry] = useState<TrendlineEntry | null | "pending">("pending");
   /** Bumped by "Try again": always a live read, never the stored one. */
   const [attempt, setAttempt] = useState(0);
 
-  // The 3PTL: the stored run's reading when it already covers this code (a
-  // holding outside the list does), otherwise a live read of the chart. It is
-  // kept here only — a lookup never writes into the stored run.
   useEffect(() => {
     if (storedEntry && attempt === 0) {
       const s = storedEntry.unreadable ? null : readSentiment(storedEntry.sentiment, storedEntry.note);
       setRead(s === null
         ? { state: "none", why: "Under a year of price history, so no 3PTL yet.", retry: false }
         : { state: "ok", sentiment: s, knife: !!storedEntry.knife, price: null, perf: storedEntry.perf ?? null, stored: true });
+      setEntry(s === null && !storedEntry.unreadable
+        ? { sentiment: null, unreadable: true, note: storedEntry.note }
+        : null);
       return;
     }
     type Resp = {
       sentiment?: string; note?: string; error?: string; months?: number; price?: number; knife?: boolean;
       perf?: { r1y: number | null; r3y: number | null; r5y: number | null };
+      events?: { kind?: string; date?: string }[];
     };
     const ctl = new AbortController();
     const once = (): Promise<Resp> =>
       fetch(`/api/trendline-v3?code=${encodeURIComponent(code)}`, { signal: ctl.signal })
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`error ${r.status}`))));
     setRead({ state: "loading" });
+    setEntry("pending");
     (async () => {
       try {
         let j = await once();
@@ -467,25 +519,43 @@ function UnscoredView({
               ? `Yahoo didn't return prices for ${code}.AX just now.`
               : `No prices came back from Yahoo for ${code}.AX — the code may be wrong, or Yahoo may be busy.`,
           });
+          setEntry({ sentiment: null, unreadable: true, note: "No 3PTL — no price history could be read" });
           return;
         }
         const s = j.error ? null : readSentiment(j.sentiment, j.note);
         if (s === null) {
+          const m = typeof j.months === "number" && j.months > 0 && j.error ? j.months : null;
           setRead({
             state: "none", retry: false,
-            why: j.error && j.months
-              ? `Only ${j.months} month${j.months === 1 ? "" : "s"} of price history, so no 3PTL yet.`
+            why: m !== null
+              ? `Only ${m} month${m === 1 ? "" : "s"} of price history, so no 3PTL yet.`
               : "Under a year of price history, so no 3PTL yet.",
           });
+          setEntry({
+            sentiment: null, unreadable: true,
+            note: m !== null ? `No 3PTL yet — only ${m} month${m === 1 ? "" : "s"} of price history` : "No 3PTL yet — under a year of price history",
+          });
           return;
+        }
+        let lastBuyBreach: string | null = null;
+        for (const e of j.events ?? []) {
+          if (e.kind === "BUY" && typeof e.date === "string" && (!lastBuyBreach || e.date > lastBuyBreach)) lastBuyBreach = e.date;
         }
         setRead({
           state: "ok", sentiment: s, knife: j.knife === true,
           price: typeof j.price === "number" ? j.price : null, perf: j.perf ?? null, stored: false,
         });
+        setEntry({
+          sentiment: toStoredSentiment(j.sentiment),
+          note: j.note,
+          lastBuyBreach,
+          ...(j.knife === true ? { knife: true } : {}),
+          ...(j.perf ? { perf: j.perf } : {}),
+        });
       } catch (e: unknown) {
         if (ctl.signal.aborted || (e as { name?: string })?.name === "AbortError") return;
         setRead({ state: "none", why: "The chart could not be read just now.", retry: true });
+        setEntry({ sentiment: null, unreadable: true, note: "No 3PTL — the chart could not be read" });
       }
     })();
     return () => ctl.abort();
@@ -493,19 +563,282 @@ function UnscoredView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code, storedEntry, attempt]);
 
+  return { read, entry, retry: () => setAttempt((n) => n + 1) };
+}
+
+/** The 3PTL reading as a line of text, with "Try again" when a retry might help. */
+function ChartLine({ read, onRetry }: { read: Read3ptl; onRetry: () => void }) {
+  if (read.state === "loading") return <span className="text-gray-400">Reading the chart…</span>;
+  if (read.state === "none") {
+    return (
+      <span className="text-gray-500">
+        {read.why}
+        {read.retry && (
+          <button onClick={onRetry} className="ml-1.5 text-indigo-600 underline hover:text-indigo-800">
+            Try again
+          </button>
+        )}
+      </span>
+    );
+  }
+  return (
+    <>
+      <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${CHIP[read.sentiment]}`}>
+        {read.sentiment}{read.knife ? " 🔪" : ""}
+      </span>
+      {read.price !== null && <span className="text-gray-600"> · ${read.price.toFixed(read.price < 1 ? 3 : 2)}</span>}
+      {read.perf && (read.perf.r1y !== null || read.perf.r3y !== null) && (
+        <span className="block text-xs text-gray-500 mt-1">
+          Total return {read.perf.r1y !== null && `1Y ${pct(read.perf.r1y)}`}
+          {read.perf.r3y !== null && ` · 3Y ${pct(read.perf.r3y)}`}
+          {read.perf.r5y !== null && ` · 5Y ${pct(read.perf.r5y)}`}
+        </span>
+      )}
+      {read.stored && <span className="block text-xs text-gray-400 mt-1">from the last 3PTL run</span>}
+    </>
+  );
+}
+
+/**
+ * A company his checklist filter leaves out, scored from Stock Doctor's
+ * whole-market export by the table's own chain. Lookup only.
+ */
+function MarketScoredView({ row, ...ctx }: CodeLookupProps & { row: StockRow }) {
+  const code = String(row.Code).trim().toUpperCase();
+  const chart = useChart(code, ctx.trendlines?.data[code], true);
+
+  // PE / equity history: the workbook's row, unless a read made here is newer.
+  const p2Row = ctx.phase2?.[code] ?? null;
+  const read = ctx.lookupHistory?.data[code] ?? null;
+  const readEntry = useMemo(() => (read ? toPhase2Entry(read) : null), [read]);
+  const useRead = !!readEntry && (!p2Row || (readEntry.lastPeriod ?? "") > String(p2Row.lastPeriod ?? ""));
+
+  // Scored only once the chart is in: without it the sentiment would fall
+  // back to the export's SDMAX reading, which the table never uses for it.
+  const stock = chart.entry === "pending" || !ctx.scoreLookupRow
+    ? null
+    : ctx.scoreLookupRow(row, useRead ? readEntry : null, chart.entry);
+
+  const loaded = ctx.market?.loadedAt ? formatLoadedAt(ctx.market.loadedAt) : null;
+  const qav = stock?.QAV ?? null;
+  const rank = qav !== null && qav >= 10 ? ctx.buyList.filter((s) => (s.QAV ?? 0) > qav).length + 1 : null;
+
+  return (
+    <>
+      <div className="rounded-lg px-3 py-2 text-sm bg-indigo-50 text-indigo-900 border border-indigo-200 space-y-1">
+        <p>
+          <strong>Not in your Stock Doctor list</strong> — your checklist filter leaves it out. Scored here
+          from Stock Doctor&apos;s whole-market export by the table&apos;s own rules; nothing is added to the
+          table or the buy list.
+        </p>
+        {stock && (
+          <p>
+            {qav === null
+              ? <>There is no QAV, because {stock.PCF === null || stock.PCF === 0 ? "price to cash flow can't be worked out (no operating cash flow figure)" : "no checklist item could be scored"}.</>
+              : rank !== null
+              ? <>A QAV of {qav.toFixed(2)} would rank <strong>#{rank}</strong> of {ctx.buyList.length + 1} on the buy list.</>
+              : <>A QAV of {qav.toFixed(2)} is under 10.</>}
+          </p>
+        )}
+      </div>
+
+      {!stock ? (
+        <p className="text-sm text-gray-500">Reading the 3PTL chart before scoring…</p>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <Tile label="QAV">
+              <span className={`inline-flex items-center justify-center min-w-[64px] rounded-full px-3 py-1 text-lg font-bold ${qavColor(qav)}`}>
+                {qav !== null ? qav.toFixed(1) : "—"}
+              </span>
+            </Tile>
+            <Tile label="Quality">
+              <span className="text-lg font-bold text-gray-800">
+                {stock.Quality !== null ? `${(stock.Quality * 100).toFixed(1)}%` : "—"}
+              </span>
+            </Tile>
+            <Tile label="PCF">
+              <span className="text-lg font-bold text-gray-800 font-mono">
+                {stock.PCF !== null ? stock.PCF.toFixed(1) : "—"}
+              </span>
+            </Tile>
+            <Tile label="Sentiment">
+              <SentimentBadge
+                stock={stock}
+                override={ctx.sentimentOverrides?.[stock.Code]}
+                onOverride={ctx.onSentimentOverride}
+              />
+            </Tile>
+          </div>
+
+          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-sm">
+            <Fact label="3PTL">
+              <ChartLine read={chart.read} onRetry={chart.retry} />
+            </Fact>
+            <Fact label="PE and equity history">
+              <HistoryPanel code={code} stock={stock} row={row} p2Row={p2Row} read={read} useRead={useRead} {...ctx} />
+            </Fact>
+          </dl>
+
+          <ScoreBreakdown stock={stock} borrowingRate={ctx.borrowingRate} phase2Loaded={ctx.phase2Loaded || !!readEntry} />
+        </>
+      )}
+
+      <p className="text-xs text-gray-400">
+        From Stock Doctor&apos;s whole-market export{loaded ? `, loaded ${loaded}` : ""}.
+      </p>
+    </>
+  );
+}
+
+type HistoryAsk =
+  | { state: "idle" }
+  | { state: "asking"; since: number }
+  | { state: "bridge"; since: number }
+  | { state: "window"; since: number }
+  | { state: "blocked" };
+
+/**
+ * Where PE Hi/Lo and Equity Increasing came from, and the "Read history"
+ * button. The read lands in the page's store (qav_lookup_history_v1), which
+ * re-renders this with it; nothing here writes the workbook.
+ */
+function HistoryPanel({
+  code, stock, row, p2Row, read, useRead, ...ctx
+}: CodeLookupProps & {
+  code: string; stock: ScoredStock; row: StockRow;
+  p2Row: Phase2Row | null; read: HistoryRead | null; useRead: boolean;
+}) {
+  const [ask, setAsk] = useState<HistoryAsk>({ state: "idle" });
+  const [now, setNow] = useState(() => Date.now());
+  const failed = ctx.historyErrors?.[code] ?? null;
+  const rec = stock as Record<string, unknown>;
+  const stale = rec._phase2Stale === 1;
+  const missing = !p2Row && !read;
+
+  // A read or a failure that arrives after the ask ends it.
+  const since = ask.state === "asking" || ask.state === "bridge" || ask.state === "window" ? ask.since : null;
+  const answered = since !== null && (
+    (read !== null && Date.parse(read.readAt) >= since) ||
+    (failed !== null && Date.parse(failed.at) >= since)
+  );
+  useEffect(() => { if (answered) setAsk({ state: "idle" }); }, [answered]);
+
+  // The live bridge answers in 15–30 seconds; after 45 say so.
+  useEffect(() => {
+    if (ask.state !== "bridge") return;
+    const t = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(t);
+  }, [ask.state]);
+  const bridgeSlow = ask.state === "bridge" && now - ask.since > 45_000;
+
+  async function start(viaWindow?: boolean) {
+    if (!ctx.onRequestHistory) return;
+    const t = Date.now();
+    setAsk({ state: "asking", since: t });
+    const how = await ctx.onRequestHistory(code, { viaWindow });
+    setNow(Date.now());
+    setAsk(how === "blocked" ? { state: "blocked" } : { state: how, since: t });
+  }
+
+  const pe = typeof row.PE === "number" ? row.PE : null;
+  const peMismatch = useRead && read && read.peCurrent !== null && pe !== null &&
+    Math.abs(read.peCurrent - pe) > Math.max(0.01, Math.abs(pe) * 0.01);
+  const label = (iso: string | null | undefined) => (iso ? String(iso).slice(0, 7) : "?");
+
+  return (
+    <div className="space-y-1.5">
+      <p>
+        {useRead && read ? (
+          <>Read from Stock Doctor {formatLoadedAt(read.readAt)} — to {label(toPhase2Entry(read).lastPeriod)}.</>
+        ) : p2Row ? (
+          <>From your Phase 2 workbook — to {label(p2Row.lastPeriod)}.</>
+        ) : (
+          <span className="text-gray-500">Not in your Phase 2 workbook, so PE Hi/Lo and Equity Increasing are left unscored.</span>
+        )}
+      </p>
+      {stale && (
+        <p className="text-xs text-amber-700">
+          Stock Doctor has results to {label(rec._phase2Now as string)}; this history stops at {label(rec._phase2Has as string)}.
+        </p>
+      )}
+      {peMismatch && (
+        <p className="text-xs text-amber-700">
+          The page read showed a current PE of {read!.peCurrent} against the export&apos;s {pe} — the export may be older than the read.
+        </p>
+      )}
+      {failed && ask.state === "idle" && <p className="text-xs text-red-600">Last read failed: {failed.error}</p>}
+
+      {ctx.onRequestHistory && (
+        ask.state === "asking" ? (
+          <p className="text-xs text-gray-500">Asking Stock Doctor…</p>
+        ) : ask.state === "bridge" ? (
+          <p className="text-xs text-gray-500">
+            {bridgeSlow ? (
+              <>
+                No answer from your Stock Doctor tab yet.{" "}
+                <button onClick={() => start(true)} className="text-indigo-600 underline hover:text-indigo-800">Open the page instead</button>
+              </>
+            ) : <>Reading {code} in your Stock Doctor tab — 15 to 30 seconds…</>}
+          </p>
+        ) : ask.state === "window" ? (
+          <p className="text-xs text-gray-600">
+            Stock Doctor&apos;s financials page for {code} is open in a new tab. Click your{" "}
+            <strong>QAV ← Stock Doctor</strong> bookmark there and the history comes back here.
+          </p>
+        ) : ask.state === "blocked" ? (
+          <p className="text-xs text-red-600">
+            The browser blocked the new tab. Allow pop-ups for this site and press Read history again.
+          </p>
+        ) : (
+          <button
+            onClick={() => void start()}
+            className={missing || stale
+              ? "text-xs font-medium rounded-md bg-indigo-600 text-white px-2.5 py-1 hover:bg-indigo-700"
+              : "text-xs text-indigo-600 underline hover:text-indigo-800"}
+            title="Reads this company's PE and Equity rows from Stock Doctor's financials page, the way the Phase 2 scrape does. Kept for this lookup only — the workbook is not changed."
+          >
+            {missing || stale ? "Read history from Stock Doctor" : "Read again"}
+          </button>
+        )
+      )}
+    </div>
+  );
+}
+
+/** Not in the list or the whole market: no QAV, and what can be shown without Stock Doctor. */
+function UnscoredView({
+  code, listed, ...ctx
+}: CodeLookupProps & { code: string; listed: MarketCompany | null }) {
+  const p2 = ctx.phase2?.[code] ?? null;
+  const chart = useChart(code, ctx.trendlines?.data[code], !!listed);
   const notListed = !listed && !!ctx.companies && Object.keys(ctx.companies).length > 0;
+  const marketAt = ctx.market?.loadedAt ? formatLoadedAt(ctx.market.loadedAt) : null;
 
   return (
     <>
       <div className="rounded-lg px-3 py-3 text-sm bg-amber-50 text-amber-900 border border-amber-200 space-y-1.5">
-        {ctx.stocks ? (
+        {ctx.stocks && marketAt ? (
+          <>
+            <p className="font-semibold">
+              {code} isn&apos;t in your Stock Doctor list or in Stock Doctor&apos;s whole-market export, so
+              there&apos;s no QAV score.
+            </p>
+            <p>
+              The whole market was loaded {marketAt}. A company that listed since then, or one Stock Doctor
+              does not cover, can&apos;t be scored: eight checklist items need figures only Stock Doctor
+              supplies.
+            </p>
+          </>
+        ) : ctx.stocks ? (
           <>
             <p className="font-semibold">{code} isn&apos;t in your Stock Doctor list, so there&apos;s no QAV score.</p>
             <p>
               Eight checklist items need figures only Stock Doctor supplies: forecast EPS (growth/PE,
               IV2 and half IV2), Star Stock, Financial Health rating and trend, the consensus target
-              and directors&apos; holdings. A whole-market Stock Doctor export, once it is set up, will
-              let this popup score any listed company.
+              and directors&apos; holdings. To score any listed company here, load Stock Doctor&apos;s
+              whole market: drag the new <strong>QAV ← Stock Doctor</strong> bookmark from this page and
+              click it on Stock Doctor&apos;s Stock Filter page.
             </p>
           </>
         ) : (
@@ -542,36 +875,7 @@ function UnscoredView({
           )}
         </Fact>
         <Fact label="3PTL">
-          {read.state === "loading" ? (
-            <span className="text-gray-400">Reading the chart…</span>
-          ) : read.state === "none" ? (
-            <span className="text-gray-500">
-              {read.why}
-              {read.retry && (
-                <button
-                  onClick={() => setAttempt((n) => n + 1)}
-                  className="ml-1.5 text-indigo-600 underline hover:text-indigo-800"
-                >
-                  Try again
-                </button>
-              )}
-            </span>
-          ) : (
-            <>
-              <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${CHIP[read.sentiment]}`}>
-                {read.sentiment}{read.knife ? " 🔪" : ""}
-              </span>
-              {read.price !== null && <span className="text-gray-600"> · ${read.price.toFixed(read.price < 1 ? 3 : 2)}</span>}
-              {read.perf && (read.perf.r1y !== null || read.perf.r3y !== null) && (
-                <span className="block text-xs text-gray-500 mt-1">
-                  Total return {read.perf.r1y !== null && `1Y ${pct(read.perf.r1y)}`}
-                  {read.perf.r3y !== null && ` · 3Y ${pct(read.perf.r3y)}`}
-                  {read.perf.r5y !== null && ` · 5Y ${pct(read.perf.r5y)}`}
-                </span>
-              )}
-              {read.stored && <span className="block text-xs text-gray-400 mt-1">from the last 3PTL run</span>}
-            </>
-          )}
+          <ChartLine read={chart.read} onRetry={chart.retry} />
         </Fact>
       </dl>
     </>

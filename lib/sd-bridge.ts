@@ -49,6 +49,28 @@
  *
  * It signs nobody in. If the Stock Doctor session has expired the export comes
  * back as a login page, the bookmarklet says so, and he signs in as usual.
+ *
+ * ADDED 2026-12-12, for the code lookup (components/code-lookup.tsx). Doug:
+ * "Yes, go with both once SD is back" — a whole-market export and a "Read
+ * history" button. Both ride on this bookmarklet, so it has to be dragged to
+ * the bookmarks bar once more.
+ *
+ *   - THE WHOLE MARKET. After the checklist, the same filter is exported again
+ *     with every condition set to Stock Doctor's own "Any" operand: the same
+ *     35 columns, no screening. Probed in his session: 2,426 rows in ~4s, no
+ *     row cap (`csvPage` is ignored — page 2 is the whole list again), every
+ *     checklist stock inside it with identical columns. It travels in the same
+ *     message as `market`, and the site keeps it apart from the checklist, for
+ *     lookups only. If it fails, the checklist is still sent.
+ *   - HISTORY READS, two ways. (a) After sending, the bookmarklet stays
+ *     listening in the Stock Doctor tab: the QAV tab it opened can ask it to
+ *     read one company's financials page in a hidden frame, the way the Phase 2
+ *     scrape does (tools/sd_scrape_harness.js), and gets the PE and Equity rows
+ *     back. (b) When that tab is not there to ask, the popup opens the
+ *     company's financials page itself, and the bookmarklet clicked THERE reads
+ *     the page and posts it back to the QAV tab that opened it.
+ *   Every message is accepted only from the other site's exact origin, and a
+ *   history request only ever names a code (letters and digits) to read.
  */
 
 /** The only origin a CSV is accepted from. */
@@ -57,15 +79,68 @@ export const SD_ORIGIN = "https://www.stockdoctor.com.au";
 /** The saved filter the bookmarklet runs. Matched by its exact name. */
 export const SD_FILTER_NAME = "2. QAV_checklist";
 
-/** Message shapes, both directions. */
-export interface BridgeCsvMessage { type: "qav-csv"; name: string; csv: string }
+/** Message shapes, both directions. `market` is Stock Doctor's whole-market
+ *  export, sent by the bookmarklet since 2026-12-12 (an older one omits it). */
+export interface BridgeCsvMessage { type: "qav-csv"; name: string; csv: string; market?: string }
 /** `error` is set, with rows 0, when the CSV arrived but could not be read —
- *  so the sender can say why instead of waiting for an answer that never comes. */
-export interface BridgeAckMessage { type: "qav-csv-ack"; rows: number; error?: string }
+ *  so the sender can say why instead of waiting for an answer that never comes.
+ *  `marketRows` / `marketError` answer for the whole-market export the same way. */
+export interface BridgeAckMessage {
+  type: "qav-csv-ack"; rows: number; error?: string; marketRows?: number; marketError?: string;
+}
 
 export function isBridgeCsvMessage(d: unknown): d is BridgeCsvMessage {
   const m = d as Partial<BridgeCsvMessage> | null;
   return !!m && m.type === "qav-csv" && typeof m.csv === "string" && m.csv.length > 0;
+}
+
+/** One company's PE / Equity history, or why it could not be read. The payload
+ *  is checked field by field in lib/lookup-history-storage.ts. */
+export function isBridgeHistoryMessage(d: unknown): d is { type: "qav-history"; code: string } {
+  const m = d as { type?: unknown; code?: unknown } | null;
+  return !!m && m.type === "qav-history" && typeof m.code === "string";
+}
+
+/** Stock Doctor's financials page for a code — where the history is read. */
+export function sdFinancialsUrl(code: string): string {
+  return `${SD_ORIGIN}/Company/${encodeURIComponent(code)}?page=financials`;
+}
+
+/**
+ * The Stock Doctor tab whose bookmarklet is still listening, or null.
+ *
+ * When the bookmarklet opened this tab, `window.opener` is that Stock Doctor
+ * tab. It answers a ping only if the bookmarklet's listener is alive there —
+ * the tab has not been reloaded or navigated since. Posting with Stock
+ * Doctor's origin as the target means nothing is delivered if the opener is
+ * anywhere else by now. Never throws.
+ */
+export function pingBridge(timeoutMs = 800): Promise<Window | null> {
+  return new Promise((resolve) => {
+    let op: Window | null = null;
+    try { op = window.opener as Window | null; } catch { op = null; }
+    if (!op || op.closed) { resolve(null); return; }
+    let settled = false;
+    const finish = (w: Window | null) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener("message", onMsg);
+      clearTimeout(timer);
+      resolve(w);
+    };
+    const onMsg = (e: MessageEvent) => {
+      if (e.origin === SD_ORIGIN && e.source === op && (e.data as { type?: unknown } | null)?.type === "qav-bridge-pong") finish(op);
+    };
+    window.addEventListener("message", onMsg);
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    try { op.postMessage({ type: "qav-bridge-ping" }, SD_ORIGIN); } catch { finish(null); }
+  });
+}
+
+/** Ask the listening Stock Doctor tab to read one company's history. The
+ *  answer arrives as a `qav-history` message (handled in app/page.tsx). */
+export function requestHistoryVia(bridge: Window, code: string): boolean {
+  try { bridge.postMessage({ type: "qav-history-request", code }, SD_ORIGIN); return true; } catch { return false; }
 }
 
 /**
@@ -77,12 +152,91 @@ export function isBridgeCsvMessage(d: unknown): d is BridgeCsvMessage {
  */
 const BOOKMARKLET_SOURCE = String.raw`(async function () {
   var QAV = "__QAV__", FILTER = "__FILTER__";
-  var box = document.getElementById("qav-bridge") || document.body.appendChild(document.createElement("div"));
+  var box = document.getElementById("qav-bridge") || document.createElement("div");
   box.id = "qav-bridge";
   box.style.cssText = "position:fixed;z-index:2147483647;top:14px;right:14px;max-width:340px;background:#4338ca;color:#fff;padding:10px 14px;border-radius:10px;font:14px/1.35 -apple-system,Segoe UI,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.25)";
-  var say = function (m) { box.textContent = "QAV \u2192 " + m; };
+  var gone = null;
+  var say = function (m) {
+    if (gone) { clearTimeout(gone); gone = null; }
+    if (!box.isConnected) document.body.appendChild(box);
+    box.textContent = "QAV \u2192 " + m;
+  };
+  var later = function (ms) { gone = setTimeout(function () { box.remove(); gone = null; }, ms); };
   var wait = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
-  if (location.hostname !== "www.stockdoctor.com.au") { box.remove(); alert("Open Stock Doctor first, then click this bookmark."); return; }
+  if (location.hostname !== "www.stockdoctor.com.au") { alert("Open Stock Doctor first, then click this bookmark."); return; }
+  // A financials page, read the way the Phase 2 scrape reads it
+  // (tools/sd_scrape_harness.js). The page renders client-side into blocks of
+  // three tables - labels, a one-row period header, values - with t=0 the
+  // ratios and t=6 the balance sheet. The label table has MORE rows than the
+  // value table, so value row = label row - the difference. PE periods are the
+  // 8 columns before "Current"; the balance sheet has no Current: its last 8.
+  var num = function (s) {
+    s = String(s == null ? "" : s).replace(/[,$%\s]/g, "");
+    if (!s || s === "-" || s === "--" || /^n\/?a$/i.test(s)) return null;
+    var neg = /^\(.*\)$/.test(s);
+    if (neg) s = s.slice(1, -1);
+    var v = parseFloat(s);
+    return isFinite(v) ? (neg ? -v : v) : null;
+  };
+  var readFinancials = function (d, final) {
+    var T = d ? d.querySelectorAll("table") : [];
+    if (T.length < 9) return null;
+    var grid = function (t) { return Array.prototype.map.call(t.rows, function (r) { return Array.prototype.map.call(r.cells, function (c) { return (c.innerText || "").trim(); }); }); };
+    var block = function (ti) { return { L: grid(T[ti]), H: grid(T[ti + 1]), V: grid(T[ti + 2]) }; };
+    var rowFor = function (b, re) {
+      for (var i = 0; i < b.L.length; i++) if (re.test(b.L[i][0] || "")) return b.V[i - (b.L.length - b.V.length)] || null;
+      return null;
+    };
+    var R = block(0), B = block(6), rh = R.H[0] || [], bh = B.H[0] || [], ci = -1;
+    for (var k = 0; k < rh.length; k++) if (/^Current$/i.test(rh[k])) { ci = k; break; }
+    if (ci < 0 && !final) return null;
+    var peRow = rowFor(R, /^PE$/), eqRow = rowFor(B, /^Equity$/), out = { pe: [], eq: [], peCurrent: null };
+    // A value row as wide as its header, or the columns are misaligned and
+    // the figures would land on the wrong periods: then that row is not read.
+    if (peRow && peRow.length !== rh.length) peRow = null;
+    if (eqRow && eqRow.length !== bh.length) eqRow = null;
+    if (ci >= 0 && peRow) { for (var i = Math.max(0, ci - 8); i < ci; i++) out.pe.push([rh[i], num(peRow[i])]); out.peCurrent = num(peRow[ci]); }
+    if (eqRow) for (var j = Math.max(0, bh.length - 8); j < bh.length; j++) out.eq.push([bh[j], num(eqRow[j])]);
+    return out;
+  };
+  // Read once the page has settled: at least four seconds in, and the same
+  // answer twice a second apart - a half-rendered page must not be sent.
+  var settle = async function (getDoc, maxMs) {
+    var t0 = Date.now(), prev = "", r = null;
+    while (Date.now() - t0 < maxMs) {
+      await wait(1000);
+      try { r = readFinancials(getDoc(), false); } catch (e) { r = null; }
+      var s = r ? JSON.stringify(r) : "";
+      if (s && s === prev && Date.now() - t0 >= 4000) return r;
+      prev = s;
+    }
+    try { return readFinancials(getDoc(), true); } catch (e) { return null; }
+  };
+  // Each read gets its own id: the receiver stores a read once however many
+  // times it is repeated, and still takes a second read of the same figures.
+  var historyMessage = function (code, r) {
+    var id = Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+    return r && (r.pe.length || r.eq.length)
+      ? { type: "qav-history", id: id, code: code, pe: r.pe, eq: r.eq, peCurrent: r.peCurrent }
+      : { type: "qav-history", id: id, code: code, error: "Stock Doctor's financials page for " + code + " did not finish loading, or has no PE or Equity rows." };
+  };
+  // HISTORY MODE: this tab was opened by the QAV popup's "Read history" button.
+  var cm = /^\/Company\/([A-Za-z0-9]{2,6})/i.exec(location.pathname);
+  if (cm && window.opener) {
+    var hc = cm[1].toUpperCase();
+    if (!/page=financials/i.test(location.search)) { say("opening the financials page \u2014 click the bookmark again there"); location.href = "/Company/" + hc + "?page=financials"; return; }
+    say("reading " + hc + "\u2019s PE and equity history\u2026");
+    var hr = await settle(function () { return document; }, 25000);
+    var hmsg = historyMessage(hc, hr), acked = false;
+    window.addEventListener("message", function (e) {
+      if (e.origin === QAV && e.data && e.data.type === "qav-history-ack" && e.data.code === hc) acked = true;
+    });
+    for (var n = 0; n < 25 && !acked; n++) { try { window.opener.postMessage(hmsg, QAV); } catch (e) {} await wait(400); }
+    if (!acked) { say("the QAV tab did not answer \u2014 open this page from the QAV lookup\u2019s Read history button, and keep that QAV tab open"); return; }
+    say(hmsg.error ? hmsg.error : hc + "\u2019s history is in QAV \u2713 \u2014 you can close this tab");
+    later(8000);
+    return;
+  }
   if (!/^\/StockFilter/i.test(location.pathname)) { say("opening the Stock Filter \u2014 click the bookmark again there"); location.href = "/StockFilter"; return; }
   var w = window.open(QAV + "/", "qavScorecard");
   if (!w) { say("pop-up blocked \u2014 allow pop-ups for stockdoctor.com.au, then click again"); return; }
@@ -112,15 +266,22 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
     if (quiet < 2) throw new Error("the filter did not finish loading");
     say("exporting\u2026");
     var q = function (s) { return document.querySelector(s) || {}; };
-    var text = "", n = 0;
+    var post = async function (body) {
+      var res = await fetch("/StockFilter/CsvExport", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString(), credentials: "same-origin" });
+      var t = new TextDecoder("windows-1252").decode(await res.arrayBuffer());
+      var at = t.indexOf("Code,Name");
+      if (!res.ok || at < 0) throw new Error("Stock Doctor did not return a CSV \u2014 are you still signed in?");
+      return { text: t, rows: t.slice(at).split(/\r?\n/).filter(function (l) { return l.trim(); }).length - 1 };
+    };
+    var text = "", n = 0, model = null, body = null;
     // An export with no rows is retried rather than sent: it means the page
     // was still settling, and an empty CSV is never what was asked for.
     for (var attempt = 0; attempt < 5 && n === 0; attempt++) {
       if (attempt) await wait(1000);
       setGicsSelectedNodes();
-      var model = jQuery.parseJSON(ko.toJSON(filtersViewModel.MainFilterGroup));
+      model = jQuery.parseJSON(ko.toJSON(filtersViewModel.MainFilterGroup));
       if (validateCriteriaList(model) === false) throw new Error("Stock Doctor rejected the filter's criteria");
-      var body = new URLSearchParams();
+      body = new URLSearchParams();
       body.set("csvModel", JSON.stringify(model));
       body.set("csvPage", "1");
       body.set("csvSortField", "Code");
@@ -129,29 +290,75 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
       body.set("csvSelectedGicsIds", q(".selectedSectors").value || "");
       body.set("csvIncludeUnknownGics", String(!!q("#includeUnknownGics").checked));
       body.set("csvIncludePortfolioStocks", String(!!q("#includeStocksInPort").checked));
-      var res = await fetch("/StockFilter/CsvExport", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: body.toString(), credentials: "same-origin" });
-      text = new TextDecoder("windows-1252").decode(await res.arrayBuffer());
-      var at = text.indexOf("Code,Name");
-      if (!res.ok || at < 0) throw new Error("Stock Doctor did not return a CSV \u2014 are you still signed in?");
-      n = text.slice(at).split(/\r?\n/).filter(function (l) { return l.trim(); }).length - 1;
+      var got = await post(body);
+      text = got.text; n = got.rows;
     }
     if (n === 0) throw new Error("Stock Doctor returned the filter with no stocks in it");
+    // THE WHOLE MARKET, for the lookup popup only: the same filter with every
+    // condition set to Stock Doctor's own "Any" - the same columns, nothing
+    // screened out. Built here each time, so nothing is saved to the account.
+    // If it fails, the checklist still goes.
+    var market = "", mRows = 0, mErr = "";
+    try {
+      say("exporting the whole market\u2026");
+      var all = JSON.parse(JSON.stringify(model));
+      if (all.SubGroups && all.SubGroups.length) throw new Error("the filter has sub-groups");
+      for (var a = 0; a < all.FilterItems.length; a++) all.FilterItems[a].Operand = "Any";
+      body.set("csvModel", JSON.stringify(all));
+      body.set("csvIncludeUnknownGics", "true");
+      var mg = await post(body);
+      if (mg.rows <= n) throw new Error("it came back no bigger than the checklist");
+      market = mg.text; mRows = mg.rows;
+    } catch (merr) { mErr = merr && merr.message ? merr.message : String(merr); }
     var name = FILTER + " " + new Date().toLocaleDateString("en-CA") + ".csv";
-    say("sending " + n + " stocks\u2026");
+    say("sending " + n + " stocks" + (mRows ? " and the whole market (" + mRows + ")" : "") + "\u2026");
     var done = false;
     window.addEventListener("message", function (e) {
       if (e.origin === QAV && e.data && e.data.type === "qav-csv-ack") {
         done = true;
         if (e.data.error) { say("QAV could not read it: " + e.data.error); return; }
-        say(e.data.rows + " stocks loaded \u2713");
-        setTimeout(function () { box.remove(); }, 6000);
+        say(e.data.rows + " stocks loaded \u2713" +
+          (e.data.marketRows ? " \u00b7 whole market " + e.data.marketRows + " \u2713"
+            : mErr ? " (whole market not sent: " + mErr + ")"
+            : e.data.marketError ? " (whole market: " + e.data.marketError + ")" : ""));
+        later(8000);
       }
     });
+    var msg = { type: "qav-csv", name: name, csv: text };
+    if (market) msg.market = market;
     for (var j = 0; j < 90 && !done; j++) {
-      try { w.postMessage({ type: "qav-csv", name: name, csv: text }, QAV); } catch (e) {}
+      try { w.postMessage(msg, QAV); } catch (e) {}
       await wait(400);
     }
     if (!done) say("the QAV tab did not answer \u2014 is it still open?");
+    // STAY LISTENING, so the QAV tab this opened can ask for one company's
+    // history without another click. Installed once per page load; requests
+    // are read one at a time, each in a fresh hidden frame.
+    if (!window.__qavHistoryListener) {
+      window.__qavHistoryListener = true;
+      var queue = Promise.resolve();
+      window.addEventListener("message", function (e) {
+        if (e.origin !== QAV || !e.data || !e.source) return;
+        var src = e.source;
+        if (e.data.type === "qav-bridge-ping") { try { src.postMessage({ type: "qav-bridge-pong" }, QAV); } catch (x) {} return; }
+        if (e.data.type !== "qav-history-request" || !/^[A-Z0-9]{2,6}$/.test(String(e.data.code))) return;
+        var code = String(e.data.code);
+        queue = queue.then(async function () {
+          say("reading " + code + "\u2019s PE and equity history\u2026");
+          var f = document.createElement("iframe");
+          f.style.cssText = "position:fixed;left:-3000px;top:0;width:1400px;height:900px";
+          f.src = "/Company/" + code + "?page=financials";
+          document.body.appendChild(f);
+          var r = null;
+          try { r = await settle(function () { return f.contentDocument; }, 30000); } catch (x) { r = null; }
+          f.remove();
+          var hm = historyMessage(code, r);
+          try { src.postMessage(hm, QAV); } catch (x) {}
+          say(hm.error ? hm.error : code + "\u2019s history sent to QAV \u2713");
+          later(6000);
+        });
+      });
+    }
   } catch (err) {
     say("failed: " + (err && err.message ? err.message : err));
   }

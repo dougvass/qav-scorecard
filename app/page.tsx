@@ -8,13 +8,18 @@ import {
   formatLoadedAt, daysSince,
 } from "@/lib/csv-storage";
 import {
-  SD_ORIGIN, SD_FILTER_NAME, BridgeAckMessage, isBridgeCsvMessage, bookmarkletHref,
+  SD_ORIGIN, SD_FILTER_NAME, BridgeAckMessage, isBridgeCsvMessage, isBridgeHistoryMessage, bookmarkletHref,
+  pingBridge, requestHistoryVia, sdFinancialsUrl,
 } from "@/lib/sd-bridge";
+import { SD_MARKET_STORAGE_KEY, loadSdMarket, saveSdMarket } from "@/lib/sd-market-storage";
+import {
+  LOOKUP_HISTORY_STORAGE_KEY, StoredLookupHistory, loadLookupHistory, saveLookupHistoryRead, parseHistoryPayload,
+} from "@/lib/lookup-history-storage";
 import {
   AccountStatus, SyncStatus, setSynced, authStatus, signIn, signOut, syncNow,
   getSyncStatus, onSyncStatus,
 } from "@/lib/server-store";
-import { PHASE2_STORAGE_KEY, StoredPhase2, monthsOld, STALE_MONTHS, scorePeHiLoLive } from "@/lib/phase2-storage";
+import { PHASE2_STORAGE_KEY, StoredPhase2, Phase2Entry, monthsOld, STALE_MONTHS, scorePeHiLoLive } from "@/lib/phase2-storage";
 import { BUYBACK_STORAGE_KEY, StoredBuybacks } from "@/lib/buyback-storage";
 import {
   SENTIMENT_STORAGE_KEY,
@@ -29,6 +34,7 @@ import {
   TRENDLINE_STORAGE_KEY,
   TRENDLINE_ENGINE,
   StoredTrendlines,
+  TrendlineEntry,
   TRENDLINE_SCORES,
   toStoredSentiment,
 } from "@/lib/trendline-storage";
@@ -685,6 +691,9 @@ function SdBookmarklet({ compact }: { compact?: boolean }) {
         </a>{" "}
         to your bookmarks bar. Then, on Stock Doctor&apos;s <em>Stock Filter</em> page, click it: it runs{" "}
         <strong>{SD_FILTER_NAME}</strong>, fetches the export and loads it here — no file, no upload.
+        It also brings Stock Doctor&apos;s whole market for the code lookup (it doesn&apos;t change the
+        table), and it reads PE and equity history for the lookup&apos;s <em>Read history</em> button.
+        A bookmark dragged before 12 Dec 2026 does neither: drag this one again and delete the old one.
         {compact && (
           <button onClick={() => setOpen(false)} className="ml-2 underline text-indigo-500 hover:text-indigo-700">hide</button>
         )}
@@ -907,6 +916,16 @@ export default function HomePage() {
    *  browser's copy of the last load rather than loaded just now. */
   const [csvMeta, setCsvMeta] =
     useState<{ loadedAt: string; source: StoredCsv["source"]; remembered: boolean } | null>(null);
+  /**
+   * The code lookup's own data (components/code-lookup.tsx): Stock Doctor's
+   * whole-market export, and PE / equity history read from Stock Doctor for a
+   * code on request. Kept APART from the checklist above — none of it is ever
+   * scored into the table, the buy list or the history. Doug, 2026-12-12.
+   */
+  const [sdMarket, setSdMarket] = useState<{ rows: StockRow[]; loadedAt: string } | null>(null);
+  const [lookupHistory, setLookupHistory] = useState<StoredLookupHistory | null>(null);
+  /** The last history read that failed, per code — shown in the popup. */
+  const [historyErrors, setHistoryErrors] = useState<Record<string, { error: string; at: string }>>({});
   /** Set by the auto-run so a commodity refresh does not pop its panel open. */
   const commodityQuiet = useRef(false);
   /** null until the server has said whether there is a passcode to sign in
@@ -1022,6 +1041,16 @@ export default function HomePage() {
     } catch { /* an unreadable cache is the same as none */ }
   }, []);
 
+  /** The lookup's whole-market export, parsed once per arrival. Kept out of
+   *  rawRows on purpose: it is never scored into the table. */
+  const readSdMarket = useCallback(() => {
+    const m = loadSdMarket();
+    if (!m) { setSdMarket(null); return; }
+    try {
+      setSdMarket({ rows: parseStockDoctorText(m.text), loadedAt: m.loadedAt });
+    } catch { setSdMarket(null); }   // an unreadable copy is the same as none
+  }, []);
+
   const readReporting = useCallback(() => {
     try {
       const raw = localStorage.getItem(REPORTING_STORAGE_KEY);
@@ -1041,8 +1070,12 @@ export default function HomePage() {
     readRedFlags();
     readReporting();
     readAsxFinancials();
+    readSdMarket();
+    setLookupHistory(loadLookupHistory());
 
     function onStorageChange(e: StorageEvent) {
+      if (e.key === SD_MARKET_STORAGE_KEY) readSdMarket();
+      if (e.key === LOOKUP_HISTORY_STORAGE_KEY) setLookupHistory(loadLookupHistory());
       if (e.key === HOLDINGS_STORAGE_KEY)  setHoldings(loadHoldings());
       if (e.key === EXPOSURE_STORAGE_KEY)  setExposure(loadExposure());
       if (e.key === REDFLAG_STORAGE_KEY)   readRedFlags();
@@ -1180,29 +1213,57 @@ export default function HomePage() {
     }, 2500);
   }, []);
 
-  // Re-score whenever raw rows, rates, or enrichment data changes
-  useEffect(() => {
-    if (!rawRows) return;
+  /**
+   * The whole scoring chain, from Stock Doctor rows to scored stocks. The table
+   * runs it over the list; the code lookup runs it over ONE row of the
+   * whole-market export (`scoreLookupRow` below), so a company looked up is
+   * scored by exactly the rules the table uses — one chain, not a copy of it.
+   * Pure apart from reading this render's state.
+   */
+  function runPipeline(rows0: StockRow[], p2: Phase2Map | null, tl: StoredTrendlines | null): ScoredStock[] {
     // Where Stock Doctor is a period behind and the company's own report has
     // been read, score from the report. The swap happens on the ROW, before
     // anything is scored, so every criterion, the buy list and the hold all
     // follow from the same figures. It undoes itself: a record only applies
     // while Stock Doctor is still on the period it was built on.
     const rows = asxFinancials
-      ? rawRows.map((r) => {
+      ? rows0.map((r) => {
           const rec = asxFinancials.data[String(r.Code).toUpperCase()];
           const sdPeriod = parseSdDate(r["Last Period Analysed"]);
           return rec && sdPeriod && isInForce(rec, sdPeriod) ? applyToRow(r, rec) : r;
         })
-      : rawRows;
+      : rows0;
     let scored = scoreStocks(rows, rates);
     scored = enrichWithCsvFreshness(scored, rows);      // freshness from the CSV first
-    if (phase2Data)  scored = enrichWithPhase2(scored, phase2Data);
+    if (p2)  scored = enrichWithPhase2(scored, p2);
     if (buybackData)  scored = enrichWithBuybacks(scored, buybackData);
-    if (trendlineData) scored = enrichWithTrendlines(scored, trendlineData);   // auto 3PTL
+    if (tl) scored = enrichWithTrendlines(scored, tl);   // auto 3PTL
     if (commodityData) scored = enrichWithCommodityGate(scored, commodityData, exposure); // commodity sell → gate
     if (Object.keys(sentimentOverrides).length > 0)
       scored = enrichWithSentimentOverrides(scored, sentimentOverrides);        // manual wins
+    return scored;
+  }
+
+  /**
+   * Score one row of Stock Doctor's whole-market export for the lookup popup,
+   * through the table's own chain. The popup supplies what the stored runs do
+   * not hold for a code outside the list — a live 3PTL reading, and Phase 2
+   * figures read from Stock Doctor on request — and only for that one code.
+   * Nothing is stored and nothing reaches the table.
+   */
+  const scoreLookupRow = (row: StockRow, p2Entry: Phase2Entry | null, trend: TrendlineEntry | null): ScoredStock => {
+    const code = String(row.Code).trim().toUpperCase();
+    const p2: Phase2Map | null = p2Entry ? { [code]: p2Entry } : phase2Data;
+    const tl: StoredTrendlines | null = trend
+      ? { timestamp: trendlineData?.timestamp ?? "", checkedCount: 1, data: { [code]: trend } }
+      : trendlineData;
+    return runPipeline([row], p2, tl)[0];
+  };
+
+  // Re-score whenever raw rows, rates, or enrichment data changes
+  useEffect(() => {
+    if (!rawRows) return;
+    const scored = runPipeline(rawRows, phase2Data, trendlineData);
     setAllStocks(scored);
     const list = makeBuyList(scored);
     setBuyList(list);
@@ -1351,6 +1412,8 @@ export default function HomePage() {
     if (got(MARKET_STORAGE_KEY))    marketArrived();
     if (got(REDFLAG_STORAGE_KEY))   readRedFlags();
     if (got(ASX_FINANCIALS_STORAGE_KEY)) readAsxFinancials();
+    if (got(SD_MARKET_STORAGE_KEY)) readSdMarket();
+    if (got(LOOKUP_HISTORY_STORAGE_KEY)) setLookupHistory(loadLookupHistory());
     if (got(CSV_STORAGE_KEY))       restoreCsv();
   // The loaders are plain functions that only call state setters.
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1385,32 +1448,108 @@ export default function HomePage() {
   // only ever parsed as a CSV. The sender repeats until it is acknowledged
   // (this listener does not exist until the page has hydrated), so a repeat of
   // the CSV just loaded is acknowledged again without being loaded twice.
-  const lastBridge = useRef<{ csv: string; rows: number } | null>(null);
+  //
+  // Since 2026-12-12 the same message can carry `market`, Stock Doctor's
+  // whole-market export. It is stored for the code lookup and NOTHING else —
+  // it never goes near ingestCsv, so the table, the buy list and the history
+  // are exactly what the checklist alone gives. A `qav-history` message is one
+  // company's PE / Equity history, read for the lookup's "Read history" button.
+  const lastBridge = useRef<{ csv: string; rows: number; market?: string; marketRows?: number; marketError?: string } | null>(null);
+  const lastHistory = useRef<string>("");
   useEffect(() => {
+    const reply = (e: MessageEvent, msg: unknown) => {
+      try { (e.source as Window | null)?.postMessage(msg, e.origin); } catch { /* sender gone */ }
+    };
     const onMessage = (e: MessageEvent) => {
-      if (e.origin !== SD_ORIGIN || !isBridgeCsvMessage(e.data)) return;
-      let rows: number;
-      if (lastBridge.current && lastBridge.current.csv === e.data.csv) {
-        rows = lastBridge.current.rows;
-      } else {
-        try {
-          rows = ingestCsv(e.data.csv, e.data.name, "stockdoctor");
-        } catch (err) {
-          const why = err instanceof Error ? err.message : "the export could not be read";
-          setError(`Stock Doctor export: ${why}`);
-          // Tell the sender why, so its banner does not sit waiting.
-          const nack: BridgeAckMessage = { type: "qav-csv-ack", rows: 0, error: why };
-          try { (e.source as Window | null)?.postMessage(nack, e.origin); } catch { /* sender gone */ }
-          return;
+      if (e.origin !== SD_ORIGIN) return;
+      if (isBridgeHistoryMessage(e.data)) {
+        const got = parseHistoryPayload(e.data);
+        if (!got) return;
+        // The sender repeats until acknowledged: store each answer once. Each
+        // read carries its own id, so a deliberate second read of the same
+        // figures is still taken.
+        const id = (e.data as { id?: unknown }).id;
+        const key = `${got.code}|${typeof id === "string" ? id : JSON.stringify(e.data)}`;
+        if (key !== lastHistory.current) {
+          lastHistory.current = key;
+          if ("read" in got) {
+            const saved = saveLookupHistoryRead(got.code, got.read);
+            setLookupHistory((cur) => saved ?? {
+              timestamp: got.read.readAt,
+              data: { ...(cur?.data ?? {}), [got.code]: got.read },
+            });
+            setHistoryErrors((cur) => { const n = { ...cur }; delete n[got.code]; return n; });
+          } else {
+            setHistoryErrors((cur) => ({ ...cur, [got.code]: { error: got.error, at: new Date().toISOString() } }));
+          }
         }
-        lastBridge.current = { csv: e.data.csv, rows };
+        reply(e, { type: "qav-history-ack", code: got.code });
+        return;
       }
-      const ack: BridgeAckMessage = { type: "qav-csv-ack", rows };
-      try { (e.source as Window | null)?.postMessage(ack, e.origin); } catch { /* sender gone */ }
+      if (!isBridgeCsvMessage(e.data)) return;
+      const market = typeof e.data.market === "string" && e.data.market.length > 0 ? e.data.market : undefined;
+      const last = lastBridge.current;
+      if (last && last.csv === e.data.csv && last.market === market) {
+        const again: BridgeAckMessage = {
+          type: "qav-csv-ack", rows: last.rows, marketRows: last.marketRows, marketError: last.marketError,
+        };
+        reply(e, again);
+        return;
+      }
+      let rows: number;
+      try {
+        rows = ingestCsv(e.data.csv, e.data.name, "stockdoctor");
+      } catch (err) {
+        const why = err instanceof Error ? err.message : "the export could not be read";
+        setError(`Stock Doctor export: ${why}`);
+        // Tell the sender why, so its banner does not sit waiting.
+        const nack: BridgeAckMessage = { type: "qav-csv-ack", rows: 0, error: why };
+        reply(e, nack);
+        return;
+      }
+      let marketRows: number | undefined, marketError: string | undefined;
+      if (market) {
+        try {
+          const parsed = parseStockDoctorText(market);
+          if (parsed.length <= rows) throw new Error("it held no more stocks than the checklist");
+          const loadedAt = new Date().toISOString();
+          setSdMarket({ rows: parsed, loadedAt });
+          marketRows = parsed.length;
+          if (!saveSdMarket({ name: `whole market ${loadedAt.slice(0, 10)}.csv`, loadedAt, source: "stockdoctor", text: market })) {
+            marketError = "loaded, but this browser had no room to keep it after this visit";
+          }
+        } catch (err) {
+          marketError = err instanceof Error ? err.message : "it could not be read";
+        }
+      }
+      lastBridge.current = { csv: e.data.csv, rows, market, marketRows, marketError };
+      const ack: BridgeAckMessage = { type: "qav-csv-ack", rows, marketRows, marketError };
+      reply(e, ack);
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, [ingestCsv]);
+
+  /**
+   * The lookup popup's "Read history" button. First choice: the Stock Doctor
+   * tab that opened this one, if its bookmarklet is still listening — it reads
+   * the company in a hidden frame with no further clicks. Otherwise open the
+   * company's financials page for him to click the bookmark on. Either way the
+   * answer arrives as a `qav-history` message, handled above.
+   */
+  const requestHistory = useCallback(async (
+    code: string, opts?: { viaWindow?: boolean },
+  ): Promise<"bridge" | "window" | "blocked"> => {
+    setHistoryErrors((cur) => { const n = { ...cur }; delete n[code]; return n; });
+    if (!opts?.viaWindow) {
+      const bridge = await pingBridge();
+      if (bridge && requestHistoryVia(bridge, code)) return "bridge";
+    }
+    // Deliberately not noopener: the bookmark run on that page posts its
+    // answer back through window.opener.
+    const w = window.open(sdFinancialsUrl(code), "qavHistory");
+    return w ? "window" : "blocked";
+  }, []);
 
   /**
    * Auto-check: fetch each stock's ASX announcement HTML page via the edge
@@ -2327,6 +2466,11 @@ export default function HomePage() {
               reporting={reporting?.data}
               sentimentOverrides={sentimentOverrides}
               onSentimentOverride={saveSentimentOverride}
+              market={sdMarket}
+              scoreLookupRow={scoreLookupRow}
+              lookupHistory={lookupHistory}
+              historyErrors={historyErrors}
+              onRequestHistory={requestHistory}
             />
           </div>
           {/* SIGN IN — the far top right, at every width. It used to be the
