@@ -99,6 +99,7 @@ import {
 import { UploadZone } from "@/components/upload-zone";
 import { SummaryStats } from "@/components/summary-stats";
 import { StockTable } from "@/components/stock-table";
+import { CodeLookup } from "@/components/code-lookup";
 import {
   UploadCloud,
   RefreshCw,
@@ -2305,6 +2306,28 @@ export default function HomePage() {
               <h1 className="text-lg font-bold text-gray-900 leading-none">QAV Scorecard</h1>
               <p className="hidden sm:block text-xs text-gray-400 mt-0.5">ASX Stock Ranker — Tony Kynaston method</p>
             </div>
+          </div>
+          {/* LOOK UP ANY CODE — a popup with its QAV score (Doug, 2026-12-12).
+              Beside the title from small-tablet width up; on a phone it takes
+              a row of its own under the title, ahead of the buttons. */}
+          <div className="order-3 basis-full sm:order-1 sm:basis-auto">
+            <CodeLookup
+              stocks={allStocks}
+              buyList={buyList}
+              funds={fundRows}
+              listLoadedAt={csvMeta?.loadedAt ?? null}
+              companies={market?.companies}
+              companiesAsOf={market?.asOf ?? null}
+              phase2={phase2Data}
+              trendlines={trendlineData}
+              borrowingRate={borrowingRate}
+              phase2Loaded={phase2Loaded}
+              ownedCodes={ownedCodes}
+              redFlags={redFlagView}
+              reporting={reporting?.data}
+              sentimentOverrides={sentimentOverrides}
+              onSentimentOverride={saveSentimentOverride}
+            />
           </div>
           {/* SIGN IN — the far top right, at every width. It used to be the
               first button of the group below, which put it at the LEFT end of

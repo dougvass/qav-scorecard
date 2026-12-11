@@ -121,7 +121,7 @@ const SENTIMENT_OPTIONS: { label: SentimentOverride | "Auto"; value: SentimentOv
   { label: "Bearish", value: "Bearish" },
 ];
 
-function SentimentBadge({
+export function SentimentBadge({
   stock,
   override,
   onOverride,
@@ -218,6 +218,103 @@ function SentimentBadge({
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * The small tags beside a code: red flag, held, Phase 2 missing or out of date,
+ * scored from an ASX report, and the reporting-season hold. One component so
+ * the table row and the code-lookup popup (components/code-lookup.tsx) can
+ * never disagree about what a stock is carrying.
+ */
+export function CodeMarkers({
+  stock, redFlags, ownedCodes, reporting,
+}: {
+  stock: ScoredStock;
+  redFlags?: Record<string, RedFlagEntry>;
+  ownedCodes?: Set<string>;
+  reporting?: Record<string, ReportingStatus>;
+}) {
+  return (
+    <>
+      {(() => {
+        const rf = redFlags?.[stock.Code];
+        if (!hasRedFlag(rf)) return null;
+        return (
+          <span
+            className="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-300 align-middle cursor-help"
+            title={redFlagSummary(rf)}
+          >
+            ⚑ RED FLAG
+          </span>
+        );
+      })()}
+      {ownedCodes?.has(stock.Code) && (
+        <span
+          className="ml-1.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-violet-100 text-violet-700 border border-violet-300 align-middle"
+          title="You hold this — see the My Holdings tab"
+        >
+          held
+        </span>
+      )}
+      {(stock as Record<string, unknown>)._missingPhase2 === 1 && (
+        <a
+          href={`https://www.stockdoctor.com.au/Company/${stock.Code}?page=financials`}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => e.stopPropagation()}
+          className="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-700 border border-sky-300 align-middle hover:bg-sky-200"
+          title={`No Phase 2 score yet for ${(stock as Record<string, unknown>)._missingWhich}. Open Stock Doctor financials to collect it, then add to the Phase 2 sheet.`}
+        >
+          🔎 P2
+        </a>
+      )}
+      {/* Phase 2 history is behind Stock Doctor: the company has
+          reported a newer period than the history holds. Set by
+          enrichWithPhase2 on every scoring run. */}
+      {(stock as Record<string, unknown>)._phase2Stale === 1 && (
+        <a
+          href={`https://www.stockdoctor.com.au/Company/${stock.Code}?page=financials`}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => e.stopPropagation()}
+          className="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 border border-indigo-300 align-middle hover:bg-indigo-200"
+          title={`Phase 2 out of date — PE / Equity history stops at ${String((stock as Record<string, unknown>)._phase2Has ?? "").slice(0, 7)}, Stock Doctor now has ${String((stock as Record<string, unknown>)._phase2Now ?? "").slice(0, 7)}. PE Hi/Lo and Equity Increasing are scored on the older history until it is re-collected.`}
+        >
+          ♻️ P2
+        </a>
+      )}
+      {/* Scored from the company's own ASX report because Stock
+          Doctor is a period behind — lib/asx-financials.ts. */}
+      {!!(stock as Record<string, unknown>)._asxPeriod && (
+        <span
+          className="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-teal-100 text-teal-800 border border-teal-300 align-middle cursor-help"
+          title={String((stock as Record<string, unknown>)._asxNote ?? "")}
+        >
+          📄 ASX {String((stock as Record<string, unknown>)._asxPeriod).slice(0, 7)}
+        </span>
+      )}
+      {(stock as Record<string, unknown>)._staleData === 1 && (() => {
+        // What the ASX says about it, when the reporting check
+        // has an answer for the period this stock is still on.
+        const period = String((stock as Record<string, unknown>)._lastPeriod ?? "").slice(0, 10);
+        const rep = reporting?.[stock.Code];
+        const known = rep && rep.balanceDate === period && rep.state !== "unknown" ? rep : null;
+        const tone = known?.state === "overdue"
+          ? "bg-red-100 text-red-700 border-red-300"
+          : "bg-amber-100 text-amber-700 border-amber-300";
+        return (
+          <span
+            className={`ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded-full border align-middle cursor-help ${tone}`}
+            title={`HOLD — last reported numbers are ${((stock as Record<string, unknown>)._dataMonthsOld as number)?.toFixed(1)} months old (period ${period}). Reporting-season rule: don't buy on data older than 6 months.${known ? `\n${known.detail}` : " Check Stock Doctor for fresh numbers."}`}
+          >
+            📅 {((stock as Record<string, unknown>)._dataMonthsOld as number)?.toFixed(1)}mo
+            {known?.state === "reported" && " · on ASX"}
+            {known?.state === "overdue" && " · overdue"}
+          </span>
+        );
+      })()}
+    </>
   );
 }
 
@@ -484,83 +581,7 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
                       >
                         {stock.Code}
                       </a>
-                      {(() => {
-                        const rf = redFlags?.[stock.Code];
-                        if (!hasRedFlag(rf)) return null;
-                        return (
-                          <span
-                            className="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-300 align-middle cursor-help"
-                            title={redFlagSummary(rf)}
-                          >
-                            ⚑ RED FLAG
-                          </span>
-                        );
-                      })()}
-                      {ownedCodes?.has(stock.Code) && (
-                        <span
-                          className="ml-1.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-violet-100 text-violet-700 border border-violet-300 align-middle"
-                          title="You hold this — see the My Holdings tab"
-                        >
-                          held
-                        </span>
-                      )}
-                      {(stock as Record<string, unknown>)._missingPhase2 === 1 && (
-                        <a
-                          href={`https://www.stockdoctor.com.au/Company/${stock.Code}?page=financials`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-700 border border-sky-300 align-middle hover:bg-sky-200"
-                          title={`No Phase 2 score yet for ${(stock as Record<string, unknown>)._missingWhich}. Open Stock Doctor financials to collect it, then add to the Phase 2 sheet.`}
-                        >
-                          🔎 P2
-                        </a>
-                      )}
-                      {/* Phase 2 history is behind Stock Doctor: the company has
-                          reported a newer period than the history holds. Set by
-                          enrichWithPhase2 on every scoring run. */}
-                      {(stock as Record<string, unknown>)._phase2Stale === 1 && (
-                        <a
-                          href={`https://www.stockdoctor.com.au/Company/${stock.Code}?page=financials`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 border border-indigo-300 align-middle hover:bg-indigo-200"
-                          title={`Phase 2 out of date — PE / Equity history stops at ${String((stock as Record<string, unknown>)._phase2Has ?? "").slice(0, 7)}, Stock Doctor now has ${String((stock as Record<string, unknown>)._phase2Now ?? "").slice(0, 7)}. PE Hi/Lo and Equity Increasing are scored on the older history until it is re-collected.`}
-                        >
-                          ♻️ P2
-                        </a>
-                      )}
-                      {/* Scored from the company's own ASX report because Stock
-                          Doctor is a period behind — lib/asx-financials.ts. */}
-                      {!!(stock as Record<string, unknown>)._asxPeriod && (
-                        <span
-                          className="ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-teal-100 text-teal-800 border border-teal-300 align-middle cursor-help"
-                          title={String((stock as Record<string, unknown>)._asxNote ?? "")}
-                        >
-                          📄 ASX {String((stock as Record<string, unknown>)._asxPeriod).slice(0, 7)}
-                        </span>
-                      )}
-                      {(stock as Record<string, unknown>)._staleData === 1 && (() => {
-                        // What the ASX says about it, when the reporting check
-                        // has an answer for the period this stock is still on.
-                        const period = String((stock as Record<string, unknown>)._lastPeriod ?? "").slice(0, 10);
-                        const rep = reporting?.[stock.Code];
-                        const known = rep && rep.balanceDate === period && rep.state !== "unknown" ? rep : null;
-                        const tone = known?.state === "overdue"
-                          ? "bg-red-100 text-red-700 border-red-300"
-                          : "bg-amber-100 text-amber-700 border-amber-300";
-                        return (
-                          <span
-                            className={`ml-1.5 text-[10px] font-medium px-1.5 py-0.5 rounded-full border align-middle cursor-help ${tone}`}
-                            title={`HOLD — last reported numbers are ${((stock as Record<string, unknown>)._dataMonthsOld as number)?.toFixed(1)} months old (period ${period}). Reporting-season rule: don't buy on data older than 6 months.${known ? `\n${known.detail}` : " Check Stock Doctor for fresh numbers."}`}
-                          >
-                            📅 {((stock as Record<string, unknown>)._dataMonthsOld as number)?.toFixed(1)}mo
-                            {known?.state === "reported" && " · on ASX"}
-                            {known?.state === "overdue" && " · overdue"}
-                          </span>
-                        );
-                      })()}
+                      <CodeMarkers stock={stock} redFlags={redFlags} ownedCodes={ownedCodes} reporting={reporting} />
                     </td>
                     <td className="hidden md:table-cell px-3 py-3 text-gray-700 max-w-[220px] truncate" title={stock.Name}>
                       {stock.Name}
@@ -666,7 +687,7 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
   );
 }
 
-function ScoreBreakdown({ stock, borrowingRate, phase2Loaded }: { stock: ScoredStock; borrowingRate: number; phase2Loaded?: boolean }) {
+export function ScoreBreakdown({ stock, borrowingRate, phase2Loaded }: { stock: ScoredStock; borrowingRate: number; phase2Loaded?: boolean }) {
   const adt = stock["Avg Trade 3M ($000)"];
   const price = stock["Share Price ($)"];
   const divYield = stock["Div Yield (%)"];
