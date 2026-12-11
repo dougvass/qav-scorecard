@@ -193,6 +193,24 @@ const AUTO_REPORTING_LIMIT = 60;
  */
 const EARLIEST_DEADLINE_MONTHS = 8;
 
+/** Which notice boxes are minimised, in this browser only. */
+const HIDDEN_BOXES_KEY = "qav_ui_hidden_boxes_v1";
+
+/** The small Hide / Show switch in the top-right corner of a notice box. */
+function BoxToggle({ hidden, onToggle, tone }: { hidden: boolean; onToggle: () => void; tone: string }) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={!hidden}
+      title={hidden ? "Show the whole box" : "Minimise this box to its heading"}
+      className={`shrink-0 text-xs font-normal underline underline-offset-2 ${tone}`}
+    >
+      {hidden ? "Show ▾" : "Hide ▴"}
+    </button>
+  );
+}
+
 /** The local calendar day of an ISO timestamp, as YYYY-MM-DD. */
 function localDay(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -891,6 +909,25 @@ export default function HomePage() {
    *  Doctor's while it is a period behind — see lib/asx-financials.ts. */
   const [asxFinancials, setAsxFinancials] = useState<StoredAsxFinancials | null>(null);
   const [asxReading, setAsxReading] = useState<string | null>(null);
+  /** The notice boxes Doug has minimised (Doug, 2026-12-12: "make the
+   *  reporting season hold and period behind info boxes minimisable, a little
+   *  hide in top right of their box"). A display preference for this browser
+   *  only, so it is not synced; a hidden box keeps its heading and counts. */
+  const [hiddenBoxes, setHiddenBoxes] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(HIDDEN_BOXES_KEY);
+      const parsed: unknown = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === "object") setHiddenBoxes(parsed as Record<string, boolean>);
+    } catch { /* unreadable: show every box */ }
+  }, []);
+  const toggleBox = useCallback((id: string) => {
+    setHiddenBoxes((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      try { localStorage.setItem(HIDDEN_BOXES_KEY, JSON.stringify(next)); } catch { /* full: still hides for this visit */ }
+      return next;
+    });
+  }, []);
   const [phase2Loaded, setPhase2Loaded] = useState(false);
   const [phase2StockCount, setPhase2StockCount] = useState(0);
   const [phase2Data, setPhase2Data] = useState<Phase2Map | null>(null);
@@ -2945,14 +2982,22 @@ export default function HomePage() {
               {r.code}{note && <span className="opacity-70"> {note}</span>}
             </a>
           );
+          const hidden = !!hiddenBoxes.reportingHold;
           return (
             <div className="bg-amber-50 border border-amber-200 text-amber-800 px-5 py-3 rounded-xl text-sm space-y-2">
-              <p className="font-semibold">
-                📅 Reporting-season hold: {rows.length} stock{rows.length !== 1 ? "s" : ""} running on numbers
-                older than {STALE_MONTHS} months{listed > 0 && <> — {listed} on your buy list</>}.
-                {reportingChecking && <span className="font-normal text-amber-600"> Checking the ASX…</span>}
-              </p>
-              {overdue.length > 0 && (
+              <div className="flex items-start justify-between gap-3">
+                <p className="font-semibold">
+                  📅 Reporting-season hold: {rows.length} stock{rows.length !== 1 ? "s" : ""} running on numbers
+                  older than {STALE_MONTHS} months{listed > 0 && <> — {listed} on your buy list</>}.
+                  {/* Minimised, a red flag still shows: an overdue result is never hidden. */}
+                  {hidden && overdue.length > 0 && (
+                    <span className="text-red-700"> ⚑ {overdue.length} overdue.</span>
+                  )}
+                  {reportingChecking && <span className="font-normal text-amber-600"> Checking the ASX…</span>}
+                </p>
+                <BoxToggle hidden={hidden} onToggle={() => toggleBox("reportingHold")} tone="text-amber-700 hover:text-amber-950" />
+              </div>
+              {!hidden && overdue.length > 0 && (
                 <div className="space-y-1">
                   <p className="text-xs font-semibold text-red-700">
                     ⚑ Results overdue — the deadline has passed and nothing has been lodged ({overdue.length}). Red flag.
@@ -2962,7 +3007,7 @@ export default function HomePage() {
                   </div>
                 </div>
               )}
-              {reported.length > 0 && (
+              {!hidden && reported.length > 0 && (
                 <div className="space-y-1">
                   <p className="text-xs font-semibold">
                     Reported on the ASX, not yet in Stock Doctor ({reported.length}) — the score is on the previous
@@ -2973,7 +3018,7 @@ export default function HomePage() {
                   </div>
                 </div>
               )}
-              {awaiting.length > 0 && (
+              {!hidden && awaiting.length > 0 && (
                 <div className="space-y-1">
                   <p className="text-xs font-semibold">
                     Awaiting results — not late ({awaiting.length}).
@@ -2983,7 +3028,7 @@ export default function HomePage() {
                   </div>
                 </div>
               )}
-              {unchecked.length > 0 && (
+              {!hidden && unchecked.length > 0 && (
                 <div className="space-y-1">
                   <p className="text-xs font-semibold">
                     Not checked against the ASX ({unchecked.length}) — past the earliest deadline, so these need a look.{" "}
@@ -3064,14 +3109,20 @@ export default function HomePage() {
             </button>
           );
           const reasons = (r: AsxFinancialsRecord) => r.checks.filter((k) => !k.ok).map((k) => k.detail).join(" ");
+          const hidden = !!hiddenBoxes.asxReports;
           return (
             <div className="bg-teal-50 border border-teal-200 text-teal-900 px-5 py-3 rounded-xl text-sm space-y-2">
-              <p className="font-semibold">
-                📄 Scored from the company&apos;s own ASX report where Stock Doctor is a period behind
-                {inUse.length > 0 && <> — {inUse.length} in use</>}
-                {waiting.length > 0 && <>, {waiting.length} waiting for your OK</>}.
-                {asxReading && <span className="font-normal text-teal-600"> Reading {asxReading}…</span>}
-              </p>
+              <div className="flex items-start justify-between gap-3">
+                <p className="font-semibold">
+                  📄 Scored from the company&apos;s own ASX report where Stock Doctor is a period behind
+                  {inUse.length > 0 && <> — {inUse.length} in use</>}
+                  {waiting.length > 0 && <>, {waiting.length} waiting for your OK</>}
+                  {hidden && unread.length > 0 && <>, {unread.length} could not be read</>}.
+                  {asxReading && <span className="font-normal text-teal-600"> Reading {asxReading}…</span>}
+                </p>
+                <BoxToggle hidden={hidden} onToggle={() => toggleBox("asxReports")} tone="text-teal-700 hover:text-teal-950" />
+              </div>
+              {!hidden && <>
               {inUse.map((r) => (
                 <div key={r.code} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                   <span className="font-bold w-12">{r.code}</span>
@@ -3127,6 +3178,7 @@ export default function HomePage() {
                 Health, Star Stock, forecasts, dividend yield and share count are carried over from Stock Doctor. Each reading
                 is dropped the day Stock Doctor shows the same period.
               </p>
+              </>}
             </div>
           );
         })()}

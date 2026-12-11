@@ -38,6 +38,12 @@ interface StockTableProps {
 
 type SortKey = "QAV" | "Quality" | "PCF" | "Code" | keyof ScoreColumns | "adt" | "yield" | "tr1y" | "tr3y" | "tr5y";
 
+/** The Code column, held at the left edge when the table scrolls sideways. The
+ *  edge line is an inset shadow, not a border: the table collapses its borders,
+ *  and a collapsed border stays behind when the cell sticks. Each use adds an
+ *  opaque background matching its row, and a z-index. */
+const FROZEN = "sticky left-0 shadow-[inset_-1px_0_0_#e5e7eb]";
+
 /** Total return over a horizon, percent, as the 3PTL run recorded it. */
 const TR_FIELD = { tr1y: "_tr1y", tr3y: "_tr3y", tr5y: "_tr5y" } as const;
 function totalReturnOf(stock: ScoredStock, key: keyof typeof TR_FIELD): number | null {
@@ -523,7 +529,10 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
                   Code, Price, QAV, Quality, Sentiment and the breakdown
                   button; everything else is one tap away in the breakdown. */}
               <th className="hidden md:table-cell px-3 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide w-8">#</th>
-              <Th label="Code" col="Code" className="min-w-[80px]" />
+              {/* Code stays put while the table scrolls sideways (Doug,
+                  2026-12-12). Opaque, with a hairline on its right edge, so
+                  the columns slide under it. */}
+              <Th label="Code" col="Code" className={`min-w-[80px] ${FROZEN} bg-gray-50 z-10`} />
               <th className="hidden md:table-cell px-3 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide min-w-[160px]">Company</th>
               <th className="hidden md:table-cell px-3 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">Sector</th>
               <th className="hidden sm:table-cell px-3 py-3 text-right text-xs font-semibold text-gray-500 uppercase tracking-wide">Price</th>
@@ -570,7 +579,7 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
                     }`}
                   >
                     <td className="hidden md:table-cell px-3 py-3 text-xs text-gray-400">{idx + 1}</td>
-                    <td className="px-2 md:px-3 py-3 font-bold md:whitespace-nowrap">
+                    <td className={`px-2 md:px-3 py-3 font-bold md:whitespace-nowrap ${FROZEN} z-[1] ${isExpanded ? "bg-indigo-50" : "bg-gray-50"}`}>
                       <a
                         href={`https://finance.yahoo.com/quote/${stock.Code}.AX/`}
                         target="_blank"

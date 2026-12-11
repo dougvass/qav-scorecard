@@ -897,7 +897,7 @@ export default function Page() {
               <thead className="bg-gray-50">
                 <tr>
                   <Th onClick={() => toggleSort("rank")} mark={sortMark("rank")}>Rank</Th>
-                  <Th onClick={() => toggleSort("code")} mark={sortMark("code")}>Code</Th>
+                  <Th onClick={() => toggleSort("code")} mark={sortMark("code")} frozen>Code</Th>
                   <th className="sticky top-0 z-10 bg-gray-50 px-3 py-2 text-left font-semibold text-gray-700">Name</th>
                   <th className="sticky top-0 z-10 bg-gray-50 px-3 py-2 text-left font-semibold text-gray-700">3PTL</th>
                   <Th onClick={() => toggleSort("qual")} mark={sortMark("qual")} right>Quality</Th>
@@ -914,9 +914,12 @@ export default function Page() {
               </thead>
               <tbody className="divide-y divide-gray-100">
                 {view.map((r) => (
-                  <tr key={r.code} className="hover:bg-gray-50" title={r.note}>
+                  <tr key={r.code} className="group hover:bg-gray-50" title={r.note}>
                     <td className="px-3 py-2 text-gray-500">{rankByCode.get(r.code) ?? "—"}</td>
-                    <td className="px-3 py-2 font-semibold">
+                    {/* Code stays put while the table scrolls sideways (Doug,
+                        2026-12-12): opaque, following the row's hover colour,
+                        and under the header row (z-10) when scrolled down. */}
+                    <td className="sticky left-0 z-[5] bg-white px-3 py-2 font-semibold shadow-[inset_-1px_0_0_#e5e7eb] group-hover:bg-gray-50">
                       <a
                         href={yahooUrl(r.code)}
                         target="_blank"
@@ -1033,7 +1036,7 @@ export default function Page() {
 }
 
 function Th({
-  children, onClick, mark, right,
+  children, onClick, mark, right, frozen,
 }: {
   children: ReactNode;
   onClick: () => void;
@@ -1041,12 +1044,15 @@ function Th({
    *  Level 0 is the page's own rank order, shown without a number. */
   mark: { level: number; dir: "asc" | "desc" } | null;
   right?: boolean;
+  /** Also held at the left edge: the corner cell, above both the header row
+   *  and the frozen column. */
+  frozen?: boolean;
 }) {
   return (
     <th
       onClick={onClick}
       title="Click to sort. Click up to three columns to sort by each in turn; click a sorted column again to reverse it, and once more to take it out."
-      className={`sticky top-0 z-10 cursor-pointer select-none whitespace-nowrap bg-gray-50 px-3 py-2 font-semibold hover:text-indigo-600 ${mark ? "text-indigo-700" : "text-gray-700"} ${right ? "text-right" : "text-left"}`}
+      className={`sticky top-0 ${frozen ? "left-0 z-20 shadow-[inset_-1px_0_0_#e5e7eb]" : "z-10"} cursor-pointer select-none whitespace-nowrap bg-gray-50 px-3 py-2 font-semibold hover:text-indigo-600 ${mark ? "text-indigo-700" : "text-gray-700"} ${right ? "text-right" : "text-left"}`}
     >
       {children}
       {mark ? (mark.dir === "asc" ? " ▲" : " ▼") : ""}
