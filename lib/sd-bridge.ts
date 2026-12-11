@@ -237,7 +237,7 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
     if (signedOut) return { type: "qav-history", id: id, code: code, error: "Stock Doctor has signed you out. Sign in on Stock Doctor, then press Read history again." };
     return r && (r.pe.length || r.eq.length)
       ? { type: "qav-history", id: id, code: code, pe: r.pe, eq: r.eq, peCurrent: r.peCurrent }
-      : { type: "qav-history", id: id, code: code, error: "Stock Doctor's financials page for " + code + " did not finish loading, or has no PE or Equity rows." };
+      : { type: "qav-history", id: id, code: code, error: "Stock Doctor's financials page for " + code + " did not finish loading, or has no PE or Equity rows. If Stock Doctor is slow or down, try again later; if it has signed you out, sign in first." };
   };
   // HISTORY MODE: this tab was opened by the QAV popup's "Read history" button.
   var cm = /^\/Company\/([A-Za-z0-9]{2,6})/i.exec(location.pathname);
@@ -378,12 +378,17 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
           // Nothing read: was the frame sent to a sign-in page? An expired
           // session shows one in place of the company - say so, rather than
           // "did not finish loading", which reads as worth retrying.
+          // Only what can be SEEN counts: a Stock Doctor page that is not the
+          // company, or a password field. A frame still blank, or one the
+          // browser will not let us read (an error page when the site is down),
+          // keeps the "did not finish loading" answer.
           var out = false;
           if (!r) {
             try {
-              var fd = f.contentDocument;
-              out = !/^\/Company\//i.test(f.contentWindow.location.pathname) || !!(fd && fd.querySelector("input[type=password]"));
-            } catch (x) { out = true; }
+              var fl = f.contentWindow.location, fd = f.contentDocument;
+              out = (/^https?:$/.test(fl.protocol) && !/^\/Company\//i.test(fl.pathname)) ||
+                !!(fd && fd.querySelector("input[type=password]"));
+            } catch (x) { out = false; }
           }
           f.remove();
           var hm = historyMessage(code, r, out);

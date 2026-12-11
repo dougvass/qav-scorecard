@@ -108,7 +108,7 @@ export function toPhase2Entry(r: HistoryRead): Phase2Entry {
 export function parseHistoryPayload(d: unknown): { code: string; read: HistoryRead } | { code: string; error: string } | null {
   const m = d as { code?: unknown; pe?: unknown; eq?: unknown; peCurrent?: unknown; error?: unknown } | null;
   if (!m || typeof m.code !== "string" || !/^[A-Z0-9]{2,6}$/.test(m.code)) return null;
-  if (typeof m.error === "string" && m.error) return { code: m.code, error: m.error.slice(0, 200) };
+  if (typeof m.error === "string" && m.error) return { code: m.code, error: m.error.slice(0, 300) };
   const rows = (x: unknown): PeriodValue[] | null => {
     if (!Array.isArray(x) || x.length > 12) return null;
     const out: PeriodValue[] = [];

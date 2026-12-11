@@ -56,41 +56,57 @@ const SYNCED = new Set<string>(SYNCED_KEYS);
 
 /**
  * Stores that give up their space when the browser is full. Stock Doctor's
- * whole-market export (~0.9M characters) is for the code lookup only and the
- * server keeps a copy, so when a write to one of the scorecard's own stores is
- * refused, this copy is dropped from THIS browser and the write tried again.
- * A phone's storage is the likely place for it: the list, Phase 2 and the
+ * whole-market export (~0.9M characters) is for the code lookup only, so when
+ * a write to one of the SCORECARD's own stores is refused, this browser's copy
+ * is dropped and the write tried again — but only a copy the server already
+ * holds, so nothing is lost: the newest export is never one that exists only
+ * here. A phone's storage is the likely place for it: the list, Phase 2 and the
  * history mirror already fill much of it.
  */
 const YIELDS_SPACE = ["qav_sdmarket_v1"];
 
-/** In the stamp map: the server version of a yielding store that did not fit
- *  here, so the next sync does not download it again only to fail again. */
+/** The lookup's own stores. They never make room by dropping the whole market:
+ *  a history read is only any use alongside it. */
+const LOOKUP_ONLY = ["qav_sdmarket_v1", "qav_lookup_history_v1"];
+
+/** In the stamp map: the server version of a yielding store that was dropped
+ *  or did not fit here, so sync does not download it again only to fail again
+ *  or to refill the space just freed. A newer version on the server is fetched. */
 const DECLINED = "declined:";
 
-/** Write to localStorage, making room by dropping the yielding stores if a
- *  scorecard store does not fit. False if it still does not fit. `inMeta` is
- *  the stamp map of a sync in progress, which it updates instead of writing its
- *  own copy — the sync writes its map back afterwards and would undo it. */
+/** In the stamp map: the version of a yielding store the server is known to
+ *  hold (pulled from it, or pushed to it). Only that version may be dropped. */
+const ON_SERVER = "onserver:";
+
+/** Write to localStorage, making room by dropping a yielding store if a
+ *  scorecard store does not fit. False if it still does not fit, and then
+ *  nothing has been dropped. `inMeta` is the stamp map of a sync in progress,
+ *  which it updates instead of writing its own copy — the sync writes its map
+ *  back afterwards and would undo it. */
 function storeLocally(key: string, value: string, inMeta?: Record<string, string>): boolean {
   try { localStorage.setItem(key, value); return true; } catch { /* full */ }
-  if (YIELDS_SPACE.includes(key)) return false;
+  if (LOOKUP_ONLY.includes(key)) return false;
   const meta = inMeta ?? readMeta();
-  let freed = false;
   for (const k of YIELDS_SPACE) {
-    try {
-      if (localStorage.getItem(k) === null) continue;
-      localStorage.removeItem(k);
-      freed = true;
-      // The version dropped is the server's too (or about to be): mark it, so
-      // sync does not pull it straight back into the space just freed.
-      if (meta[k]) meta[DECLINED + k] = meta[k];
-      delete meta[k];
-    } catch { /* leave it */ }
+    let held: string | null = null;
+    try { held = localStorage.getItem(k); } catch { held = null; }
+    if (held === null) continue;
+    if (!meta[k] || meta[ON_SERVER + k] !== meta[k]) continue;   // not known to be on the server
+    try { localStorage.removeItem(k); } catch { continue; }
+    let stored = false;
+    try { localStorage.setItem(key, value); stored = true; } catch { /* still too big */ }
+    if (!stored) {
+      // Dropping it was not enough: put it back as it was.
+      try { localStorage.setItem(k, held); } catch { /* it fitted a moment ago */ }
+      return false;
+    }
+    meta[DECLINED + k] = meta[k];
+    delete meta[k];
+    delete meta[ON_SERVER + k];
+    if (!inMeta) writeMeta(meta);
+    return true;
   }
-  if (!freed) return false;
-  if (!inMeta) writeMeta(meta);
-  try { localStorage.setItem(key, value); return true; } catch { return false; }
+  return false;
 }
 
 /** key -> ISO time this browser's copy was last written. */
@@ -243,6 +259,8 @@ export async function pushKey(key: string): Promise<boolean> {
     // Record the stamp that was actually sent, so an unstamped legacy copy is
     // not "newer than the server" again on the next comparison.
     if (!meta[key]) { const m = readMeta(); m[key] = updatedAt; writeMeta(m); }
+    // The server now holds this version, so it may give way for space later.
+    if (YIELDS_SPACE.includes(key)) { const m = readMeta(); m[ON_SERVER + key] = updatedAt; writeMeta(m); }
     setStatus({ error: null, lastSyncAt: new Date().toISOString() });
     return true;
   } catch {
@@ -342,6 +360,7 @@ async function doSync(): Promise<{ ok: boolean; pulled: string[]; pushed: string
         if (storeLocally(key, item.value, fresh)) {
           fresh[key] = normalise(item.updatedAt) ?? new Date().toISOString();
           delete fresh[DECLINED + key];
+          if (YIELDS_SPACE.includes(key)) fresh[ON_SERVER + key] = fresh[key];
           pulled.push(key);
         } else if (YIELDS_SPACE.includes(key)) {
           // Does not fit in this browser: remember which version, so it is not
