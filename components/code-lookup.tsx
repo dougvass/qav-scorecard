@@ -459,7 +459,10 @@ interface Chart {
    * page's 3PTL run builds one (runTrendlines in app/page.tsx): the engine's
    * sentiment and note, the month of the latest BUY event, the knife and the
    * returns. null = the stored run already covers the code, so the page's own
-   * copy is used. "pending" = still reading.
+   * copy is used. "pending" = still reading. "failed" = the read itself did not
+   * come back (network, or the route erred): NOT scored, because the 3PTL run
+   * never turns a failed request into "no chart" either — a failed batch fails
+   * the run and nothing is stored.
    *
    * One difference from the run, on purpose: the engine's "insufficient data"
    * Josephine (fewer than twelve bars inside its five-year window) is scored
@@ -467,7 +470,7 @@ interface Chart {
    * left unscored. The run still stores it as a Josephine, which the table
    * shows as Watch — the gap noted on readSentiment above.
    */
-  entry: TrendlineEntry | null | "pending";
+  entry: TrendlineEntry | null | "pending" | "failed";
   retry: () => void;
 }
 
@@ -478,7 +481,7 @@ interface Chart {
  */
 function useChart(code: string, storedEntry: TrendlineEntry | undefined, listed: boolean): Chart {
   const [read, setRead] = useState<Read3ptl>({ state: "loading" });
-  const [entry, setEntry] = useState<TrendlineEntry | null | "pending">("pending");
+  const [entry, setEntry] = useState<TrendlineEntry | null | "pending" | "failed">("pending");
   /** Bumped by "Try again": always a live read, never the stored one. */
   const [attempt, setAttempt] = useState(0);
 
@@ -555,7 +558,7 @@ function useChart(code: string, storedEntry: TrendlineEntry | undefined, listed:
       } catch (e: unknown) {
         if (ctl.signal.aborted || (e as { name?: string })?.name === "AbortError") return;
         setRead({ state: "none", why: "The chart could not be read just now.", retry: true });
-        setEntry({ sentiment: null, unreadable: true, note: "No 3PTL — the chart could not be read" });
+        setEntry("failed");
       }
     })();
     return () => ctl.abort();
@@ -615,7 +618,7 @@ function MarketScoredView({ row, ...ctx }: CodeLookupProps & { row: StockRow }) 
 
   // Scored only once the chart is in: without it the sentiment would fall
   // back to the export's SDMAX reading, which the table never uses for it.
-  const stock = chart.entry === "pending" || !ctx.scoreLookupRow
+  const stock = chart.entry === "pending" || chart.entry === "failed" || !ctx.scoreLookupRow
     ? null
     : ctx.scoreLookupRow(row, useRead ? readEntry : null, chart.entry);
 
@@ -643,7 +646,17 @@ function MarketScoredView({ row, ...ctx }: CodeLookupProps & { row: StockRow }) 
       </div>
 
       {!stock ? (
-        <p className="text-sm text-gray-500">Reading the 3PTL chart before scoring…</p>
+        chart.entry === "failed" ? (
+          <p className="text-sm text-gray-600">
+            Not scored: the 3PTL chart could not be read just now, and a score without it would leave the
+            sentiment out.
+            <button onClick={chart.retry} className="ml-1.5 text-indigo-600 underline hover:text-indigo-800">
+              Try again
+            </button>
+          </p>
+        ) : (
+          <p className="text-sm text-gray-500">Reading the 3PTL chart before scoring…</p>
+        )
       ) : (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -767,7 +780,19 @@ function HistoryPanel({
           The page read showed a current PE of {read!.peCurrent} against the export&apos;s {pe} — the export may be older than the read.
         </p>
       )}
-      {failed && ask.state === "idle" && <p className="text-xs text-red-600">Last read failed: {failed.error}</p>}
+      {failed && ask.state === "idle" && (
+        <p className="text-xs text-red-600">
+          Last read failed: {failed.error}
+          {ctx.onRequestHistory && (
+            <>
+              {" "}
+              <button onClick={() => void start(true)} className="text-indigo-600 underline hover:text-indigo-800">
+                Open the page in Stock Doctor instead
+              </button>
+            </>
+          )}
+        </p>
+      )}
 
       {ctx.onRequestHistory && (
         ask.state === "asking" ? (
@@ -784,11 +809,15 @@ function HistoryPanel({
         ) : ask.state === "window" ? (
           <p className="text-xs text-gray-600">
             Stock Doctor&apos;s financials page for {code} is open in a new tab. Click your{" "}
-            <strong>QAV ← Stock Doctor</strong> bookmark there and the history comes back here.
+            <strong>QAV ← Stock Doctor</strong> bookmark there and the history comes back here.{" "}
+            <button onClick={() => void start(true)} className="text-indigo-600 underline hover:text-indigo-800">Open it again</button>
+            {" · "}
+            <button onClick={() => setAsk({ state: "idle" })} className="text-indigo-600 underline hover:text-indigo-800">Cancel</button>
           </p>
         ) : ask.state === "blocked" ? (
           <p className="text-xs text-red-600">
-            The browser blocked the new tab. Allow pop-ups for this site and press Read history again.
+            The browser blocked the new tab. Allow pop-ups for this site, then{" "}
+            <button onClick={() => void start(true)} className="text-indigo-600 underline hover:text-indigo-800">try again</button>.
           </p>
         ) : (
           <button

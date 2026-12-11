@@ -152,17 +152,35 @@ export function requestHistoryVia(bridge: Window, code: string): boolean {
  */
 const BOOKMARKLET_SOURCE = String.raw`(async function () {
   var QAV = "__QAV__", FILTER = "__FILTER__";
-  var box = document.getElementById("qav-bridge") || document.createElement("div");
+  // ONE banner and ONE hide-timer per page, shared by every run of the
+  // bookmark and by the listeners an earlier run left behind - otherwise a
+  // second click stacks a second banner over the first.
+  var box = window.__qavBox || document.getElementById("qav-bridge") || document.createElement("div");
+  window.__qavBox = box;
   box.id = "qav-bridge";
   box.style.cssText = "position:fixed;z-index:2147483647;top:14px;right:14px;max-width:340px;background:#4338ca;color:#fff;padding:10px 14px;border-radius:10px;font:14px/1.35 -apple-system,Segoe UI,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.25)";
-  var gone = null;
   var say = function (m) {
-    if (gone) { clearTimeout(gone); gone = null; }
+    if (window.__qavGone) { clearTimeout(window.__qavGone); window.__qavGone = null; }
     if (!box.isConnected) document.body.appendChild(box);
     box.textContent = "QAV \u2192 " + m;
   };
-  var later = function (ms) { gone = setTimeout(function () { box.remove(); gone = null; }, ms); };
-  var wait = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+  var later = function (ms) {
+    if (window.__qavGone) clearTimeout(window.__qavGone);
+    window.__qavGone = setTimeout(function () { box.remove(); window.__qavGone = null; }, ms);
+  };
+  // Resolved from a message task, not inside the timer: chained timers count
+  // as nested, and Chrome throttles deeply nested timers in a tab hidden for
+  // five minutes to one wake-up a minute - which the Stock Doctor tab is, while
+  // he works in the QAV tab and asks it for a company's history.
+  var wait = function (ms) {
+    return new Promise(function (r) {
+      setTimeout(function () {
+        var c = new MessageChannel();
+        c.port1.onmessage = function () { c.port1.close(); r(); };
+        c.port2.postMessage(0);
+      }, ms);
+    });
+  };
   if (location.hostname !== "www.stockdoctor.com.au") { alert("Open Stock Doctor first, then click this bookmark."); return; }
   // A financials page, read the way the Phase 2 scrape reads it
   // (tools/sd_scrape_harness.js). The page renders client-side into blocks of
@@ -214,8 +232,9 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
   };
   // Each read gets its own id: the receiver stores a read once however many
   // times it is repeated, and still takes a second read of the same figures.
-  var historyMessage = function (code, r) {
+  var historyMessage = function (code, r, signedOut) {
     var id = Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+    if (signedOut) return { type: "qav-history", id: id, code: code, error: "Stock Doctor has signed you out. Sign in on Stock Doctor, then press Read history again." };
     return r && (r.pe.length || r.eq.length)
       ? { type: "qav-history", id: id, code: code, pe: r.pe, eq: r.eq, peCurrent: r.peCurrent }
       : { type: "qav-history", id: id, code: code, error: "Stock Doctor's financials page for " + code + " did not finish loading, or has no PE or Equity rows." };
@@ -227,11 +246,13 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
     if (!/page=financials/i.test(location.search)) { say("opening the financials page \u2014 click the bookmark again there"); location.href = "/Company/" + hc + "?page=financials"; return; }
     say("reading " + hc + "\u2019s PE and equity history\u2026");
     var hr = await settle(function () { return document; }, 25000);
-    var hmsg = historyMessage(hc, hr), acked = false;
-    window.addEventListener("message", function (e) {
+    var hmsg = historyMessage(hc, hr, false), acked = false;
+    var onHistAck = function (e) {
       if (e.origin === QAV && e.data && e.data.type === "qav-history-ack" && e.data.code === hc) acked = true;
-    });
+    };
+    window.addEventListener("message", onHistAck);
     for (var n = 0; n < 25 && !acked; n++) { try { window.opener.postMessage(hmsg, QAV); } catch (e) {} await wait(400); }
+    window.removeEventListener("message", onHistAck);
     if (!acked) { say("the QAV tab did not answer \u2014 open this page from the QAV lookup\u2019s Read history button, and keep that QAV tab open"); return; }
     say(hmsg.error ? hmsg.error : hc + "\u2019s history is in QAV \u2713 \u2014 you can close this tab");
     later(8000);
@@ -313,23 +334,26 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
     var name = FILTER + " " + new Date().toLocaleDateString("en-CA") + ".csv";
     say("sending " + n + " stocks" + (mRows ? " and the whole market (" + mRows + ")" : "") + "\u2026");
     var done = false;
-    window.addEventListener("message", function (e) {
+    var onAck = function (e) {
       if (e.origin === QAV && e.data && e.data.type === "qav-csv-ack") {
+        if (done) return;
         done = true;
         if (e.data.error) { say("QAV could not read it: " + e.data.error); return; }
+        var warn = mErr ? "whole market not sent: " + mErr : e.data.marketError ? "whole market: " + e.data.marketError : "";
         say(e.data.rows + " stocks loaded \u2713" +
-          (e.data.marketRows ? " \u00b7 whole market " + e.data.marketRows + " \u2713"
-            : mErr ? " (whole market not sent: " + mErr + ")"
-            : e.data.marketError ? " (whole market: " + e.data.marketError + ")" : ""));
-        later(8000);
+          (e.data.marketRows ? " \u00b7 whole market " + e.data.marketRows + " \u2713" : "") +
+          (warn ? " (" + warn + ")" : ""));
+        later(warn ? 20000 : 8000);
       }
-    });
+    };
+    window.addEventListener("message", onAck);
     var msg = { type: "qav-csv", name: name, csv: text };
     if (market) msg.market = market;
     for (var j = 0; j < 90 && !done; j++) {
       try { w.postMessage(msg, QAV); } catch (e) {}
       await wait(400);
     }
+    window.removeEventListener("message", onAck);
     if (!done) say("the QAV tab did not answer \u2014 is it still open?");
     // STAY LISTENING, so the QAV tab this opened can ask for one company's
     // history without another click. Installed once per page load; requests
@@ -351,8 +375,18 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
           document.body.appendChild(f);
           var r = null;
           try { r = await settle(function () { return f.contentDocument; }, 30000); } catch (x) { r = null; }
+          // Nothing read: was the frame sent to a sign-in page? An expired
+          // session shows one in place of the company - say so, rather than
+          // "did not finish loading", which reads as worth retrying.
+          var out = false;
+          if (!r) {
+            try {
+              var fd = f.contentDocument;
+              out = !/^\/Company\//i.test(f.contentWindow.location.pathname) || !!(fd && fd.querySelector("input[type=password]"));
+            } catch (x) { out = true; }
+          }
           f.remove();
-          var hm = historyMessage(code, r);
+          var hm = historyMessage(code, r, out);
           try { src.postMessage(hm, QAV); } catch (x) {}
           say(hm.error ? hm.error : code + "\u2019s history sent to QAV \u2713");
           later(6000);

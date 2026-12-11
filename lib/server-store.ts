@@ -54,6 +54,45 @@ export const SYNCED_KEYS = [
 
 const SYNCED = new Set<string>(SYNCED_KEYS);
 
+/**
+ * Stores that give up their space when the browser is full. Stock Doctor's
+ * whole-market export (~0.9M characters) is for the code lookup only and the
+ * server keeps a copy, so when a write to one of the scorecard's own stores is
+ * refused, this copy is dropped from THIS browser and the write tried again.
+ * A phone's storage is the likely place for it: the list, Phase 2 and the
+ * history mirror already fill much of it.
+ */
+const YIELDS_SPACE = ["qav_sdmarket_v1"];
+
+/** In the stamp map: the server version of a yielding store that did not fit
+ *  here, so the next sync does not download it again only to fail again. */
+const DECLINED = "declined:";
+
+/** Write to localStorage, making room by dropping the yielding stores if a
+ *  scorecard store does not fit. False if it still does not fit. `inMeta` is
+ *  the stamp map of a sync in progress, which it updates instead of writing its
+ *  own copy — the sync writes its map back afterwards and would undo it. */
+function storeLocally(key: string, value: string, inMeta?: Record<string, string>): boolean {
+  try { localStorage.setItem(key, value); return true; } catch { /* full */ }
+  if (YIELDS_SPACE.includes(key)) return false;
+  const meta = inMeta ?? readMeta();
+  let freed = false;
+  for (const k of YIELDS_SPACE) {
+    try {
+      if (localStorage.getItem(k) === null) continue;
+      localStorage.removeItem(k);
+      freed = true;
+      // The version dropped is the server's too (or about to be): mark it, so
+      // sync does not pull it straight back into the space just freed.
+      if (meta[k]) meta[DECLINED + k] = meta[k];
+      delete meta[k];
+    } catch { /* leave it */ }
+  }
+  if (!freed) return false;
+  if (!inMeta) writeMeta(meta);
+  try { localStorage.setItem(key, value); return true; } catch { return false; }
+}
+
 /** key -> ISO time this browser's copy was last written. */
 const META_KEY = "qav_sync_meta_v1";
 
@@ -148,13 +187,10 @@ function schedulePush(key: string) {
  * (quota), in which case nothing is pushed either.
  */
 export function setSynced(key: string, json: string): boolean {
-  try {
-    localStorage.setItem(key, json);
-  } catch {
-    return false;
-  }
+  if (!storeLocally(key, json)) return false;
   if (SYNCED.has(key)) {
     const meta = readMeta();
+    delete meta[DECLINED + key];   // written here, so it fits
     // Always later than the copy this write replaces, even if that copy was
     // stamped by a device whose clock runs ahead of this one. Without this, an
     // edit made just after pulling such a copy carries an EARLIER time, the
@@ -289,6 +325,7 @@ async function doSync(): Promise<{ ok: boolean; pulled: string[]; pushed: string
     for (const key of SYNCED_KEYS) {
       const mine = localStamp(key, meta);
       const theirs = normalise(server[key]);
+      if (theirs && meta[DECLINED + key] === theirs) continue;   // did not fit here last time
       if (theirs && (!mine || theirs > mine)) pull.push(key);
       else if (mine && (!theirs || mine > theirs)) push.push(key);
     }
@@ -302,11 +339,18 @@ async function doSync(): Promise<{ ok: boolean; pulled: string[]; pushed: string
       for (const key of pull) {
         const item = body.items?.[key];
         if (!item) continue;
-        try {
-          localStorage.setItem(key, item.value);
+        if (storeLocally(key, item.value, fresh)) {
           fresh[key] = normalise(item.updatedAt) ?? new Date().toISOString();
+          delete fresh[DECLINED + key];
           pulled.push(key);
-        } catch { /* quota: keep what is here and leave the server copy alone */ }
+        } else if (YIELDS_SPACE.includes(key)) {
+          // Does not fit in this browser: remember which version, so it is not
+          // downloaded again until a newer one is on the server.
+          const v = normalise(item.updatedAt);
+          if (v) fresh[DECLINED + key] = v;
+        }
+        // Anything else that does not fit: keep what is here and leave the
+        // server copy alone, as before.
       }
       writeMeta(fresh);
     }
