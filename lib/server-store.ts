@@ -50,6 +50,9 @@ export const SYNCED_KEYS = [
   // whole-market export and the history reads made from it. Never the scorecard's.
   "qav_sdmarket_v1",
   "qav_lookup_history_v1",
+  // Stock Doctor's fund distributions, read for the ETF & LIC page's income
+  // check (lib/sd-distributions.ts). Subscriber data, like the two above.
+  "qav_sd_distributions_v1",
 ] as const;
 
 const SYNCED = new Set<string>(SYNCED_KEYS);
@@ -65,9 +68,10 @@ const SYNCED = new Set<string>(SYNCED_KEYS);
  */
 const YIELDS_SPACE = ["qav_sdmarket_v1"];
 
-/** The lookup's own stores. They never make room by dropping the whole market:
- *  a history read is only any use alongside it. */
-const LOOKUP_ONLY = ["qav_sdmarket_v1", "qav_lookup_history_v1"];
+/** The lookup's own stores, and the ETF page's distributions. They never make
+ *  room by dropping the whole market: a history read is only any use alongside
+ *  it, and the ETF page takes its yields from it. */
+const LOOKUP_ONLY = ["qav_sdmarket_v1", "qav_lookup_history_v1", "qav_sd_distributions_v1"];
 
 /** In the stamp map: the server version of a yielding store that was dropped
  *  or did not fit here, so sync does not download it again only to fail again

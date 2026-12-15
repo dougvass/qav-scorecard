@@ -71,6 +71,21 @@
  *     the page and posts it back to the QAV tab that opened it.
  *   Every message is accepted only from the other site's exact origin, and a
  *   history request only ever names a code (letters and digits) to read.
+ *
+ * ADDED 2026-12-15, for the ETF & LIC page's income check (lib/sd-distributions.ts).
+ * Another drag of the bookmark.
+ *
+ *   - FUND DISTRIBUTIONS. The same listening Stock Doctor tab, asked with a
+ *     list of codes, reads each one's distribution table from
+ *     `/Dividends/Details/<CODE>` — the request Stock Doctor's own dividend
+ *     page makes, about half a second each, four at a time — and posts back
+ *     the last four years of payments (ex-date, cents, type). No frame and no
+ *     page render: it is a plain fetch in his signed-in session. A progress
+ *     message goes back every twenty funds, and one at the start, so the page
+ *     can tell an old bookmark (which never answers) from a slow one.
+ *   An older bookmark's listener is already installed on a Stock Doctor page
+ *   that has not been reloaded; the new bookmark then adds a listener for this
+ *   request alone, so the older one's history reads are not doubled.
  */
 
 /** The only origin a CSV is accepted from. */
@@ -141,6 +156,30 @@ export function pingBridge(timeoutMs = 800): Promise<Window | null> {
  *  answer arrives as a `qav-history` message (handled in app/page.tsx). */
 export function requestHistoryVia(bridge: Window, code: string): boolean {
   try { bridge.postMessage({ type: "qav-history-request", code }, SD_ORIGIN); return true; } catch { return false; }
+}
+
+/** The distributions read, both its messages. `data` is checked row by row in
+ *  lib/sd-distributions.ts before anything is stored. */
+export interface BridgeDistProgress { type: "qav-distributions-progress"; id: string; done: number; total: number }
+export interface BridgeDistResult {
+  type: "qav-distributions"; id: string; total: number;
+  data: unknown;
+  /** Codes Stock Doctor answered with no distribution table. */
+  missing: string[];
+  /** Codes whose request failed outright (network, server error). */
+  failed: string[];
+  /** The session had expired: the read stopped at the first sign of it. */
+  signedOut: boolean;
+}
+
+export function isBridgeDistMessage(d: unknown, id: string): d is BridgeDistProgress | BridgeDistResult {
+  const m = d as { type?: unknown; id?: unknown } | null;
+  return !!m && m.id === id && (m.type === "qav-distributions-progress" || m.type === "qav-distributions");
+}
+
+/** Ask the listening Stock Doctor tab for these funds' distributions. */
+export function requestDistributionsVia(bridge: Window, codes: string[], id: string): boolean {
+  try { bridge.postMessage({ type: "qav-distributions-request", id, codes }, SD_ORIGIN); return true; } catch { return false; }
 }
 
 /**
@@ -356,18 +395,70 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
     window.removeEventListener("message", onAck);
     if (!done) say("the QAV tab did not answer \u2014 is it still open?");
     // STAY LISTENING, so the QAV tab this opened can ask for one company's
-    // history without another click. Installed once per page load; requests
-    // are read one at a time, each in a fresh hidden frame.
+    // history, or every fund's distributions, without another click. Installed
+    // once per page load; requests are served one at a time, in one queue.
+    window.__qavQueue = window.__qavQueue || Promise.resolve();
+    var enqueue = function (fn) { window.__qavQueue = window.__qavQueue.then(fn).catch(function () {}); };
+    // FUND DISTRIBUTIONS: each code's table from the request Stock Doctor's own
+    // dividend page makes. The last four years only; the page keeps three.
+    var readDist = async function (src, rid, dcodes) {
+      var data = {}, missing = [], failed = [], gone = false, k = 0, done = 0, total = dcodes.length;
+      var cut = new Date(); cut.setFullYear(cut.getFullYear() - 4);
+      var cutIso = cut.toISOString().slice(0, 10);
+      var tell = function () { try { src.postMessage({ type: "qav-distributions-progress", id: rid, done: done, total: total }, QAV); } catch (x) {} };
+      var one = async function (c) {
+        try {
+          var res = await fetch("/Dividends/Details/" + c, { credentials: "same-origin" });
+          var t = await res.text();
+          if (!/\/Dividends\/Details\//i.test(res.url) || /type=.?password/i.test(t)) { gone = true; return; }
+          if (!res.ok) { failed.push(c); return; }
+          var doc = new DOMParser().parseFromString(t, "text/html");
+          var heads = Array.prototype.filter.call(doc.querySelectorAll("table"), function (x) { return x.rows.length > 0 && /Ex Date/i.test(x.rows[0].textContent); });
+          if (!heads.length) { missing.push(c); return; }
+          var tb = heads.filter(function (x) { return x.rows.length > 1; })[0], rows = [];
+          for (var i = 1; tb && i < tb.rows.length; i++) {
+            var cs = Array.prototype.map.call(tb.rows[i].cells, function (x) { return (x.textContent || "").trim(); });
+            var dm = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(cs[2] || ""), v = parseFloat(String(cs[4] || "").replace(/,/g, ""));
+            if (!dm || !isFinite(v)) continue;
+            var iso = dm[3] + "-" + dm[2] + "-" + dm[1];
+            if (iso >= cutIso) rows.push([iso, v, cs[1] || ""]);
+          }
+          data[c] = rows;
+        } catch (x) { failed.push(c); }
+      };
+      var worker = async function () {
+        while (k < total && !gone) {
+          var c = dcodes[k++];
+          await one(c);
+          done++;
+          if (done % 20 === 0) { say("reading fund distributions… " + done + "/" + total); tell(); }
+        }
+      };
+      say("reading fund distributions… 0/" + total);
+      tell();
+      await Promise.all([worker(), worker(), worker(), worker()]);
+      try { src.postMessage({ type: "qav-distributions", id: rid, total: total, data: data, missing: missing, failed: failed, signedOut: gone }, QAV); } catch (x) {}
+      say(gone ? "Stock Doctor has signed you out — sign in, then press Refresh on the QAV ETF page" : "distributions for " + Object.keys(data).length + " funds sent to QAV ✓");
+      later(8000);
+    };
+    if (!window.__qavDistListener) {
+      window.__qavDistListener = true;
+      window.addEventListener("message", function (e) {
+        if (e.origin !== QAV || !e.data || !e.source || e.data.type !== "qav-distributions-request" || !Array.isArray(e.data.codes)) return;
+        var src = e.source, rid = String(e.data.id || "").slice(0, 64);
+        var dcodes = e.data.codes.map(String).filter(function (c) { return /^[A-Z0-9]{2,6}$/.test(c); }).slice(0, 1000);
+        enqueue(function () { return readDist(src, rid, dcodes); });
+      });
+    }
     if (!window.__qavHistoryListener) {
       window.__qavHistoryListener = true;
-      var queue = Promise.resolve();
       window.addEventListener("message", function (e) {
         if (e.origin !== QAV || !e.data || !e.source) return;
         var src = e.source;
         if (e.data.type === "qav-bridge-ping") { try { src.postMessage({ type: "qav-bridge-pong" }, QAV); } catch (x) {} return; }
         if (e.data.type !== "qav-history-request" || !/^[A-Z0-9]{2,6}$/.test(String(e.data.code))) return;
         var code = String(e.data.code);
-        queue = queue.then(async function () {
+        enqueue(async function () {
           say("reading " + code + "\u2019s PE and equity history\u2026");
           var f = document.createElement("iframe");
           f.style.cssText = "position:fixed;left:-3000px;top:0;width:1400px;height:900px";

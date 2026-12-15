@@ -1,12 +1,22 @@
 "use client";
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { ETFS, type EtfMeta } from "@/lib/etfs";
 import { LICS } from "@/lib/lics";
 import { loadMarket } from "@/lib/market-storage";
 import type { MarketEtf } from "@/lib/market-index";
 import { loadFundScores, type StoredFundScores } from "@/lib/fund-scores";
+import { loadSdMarket, SD_MARKET_STORAGE_KEY, type StoredSdMarket } from "@/lib/sd-market-storage";
+import { parseStockDoctorText } from "@/lib/csv-parser";
+import {
+  loadSdDistributions, saveSdDistributions, cleanData, yearlyYields,
+  SD_DISTRIBUTIONS_KEY, type StoredSdDistributions, type DistRow,
+} from "@/lib/sd-distributions";
+import {
+  pingBridge, requestDistributionsVia, isBridgeDistMessage, SD_ORIGIN, type BridgeDistResult,
+} from "@/lib/sd-bridge";
+import { DEFAULT_BORROWING_RATE } from "@/lib/qav-scoring";
 
 // ── This page used to be its own site ────────────────────────────────────────
 //
@@ -77,6 +87,8 @@ interface TrendResult {
   perf?: Perf | null;
   risk?: Risk | null;
   avgDailyValue?: number | null;  // 3M average daily traded value ($)
+  close12?: number | null;        // raw close 12 and 24 months back
+  close24?: number | null;
   buyLine?: number | null;
   sellLine?: number | null;
   note?: string;
@@ -92,8 +104,15 @@ interface RankedEtf {
   basis: "totalReturn" | "price";
   priceSentiment: Sentiment | null; // raw-price reading, only when it differs
   price: number | null;
-  yieldPct: number | null;   // trailing distribution yield %
+  /** Trailing distribution yield %. As STORED by a run this is Yahoo's; as
+   *  SHOWN it is Stock Doctor's wherever the whole-market export has the fund
+   *  (`yieldSrc`), with Yahoo's kept in `yahooYield` for the tooltip. */
+  yieldPct: number | null;
   netYield: number | null;   // yield − mer
+  yieldSrc?: "sd" | "yahoo" | null;
+  yahooYield?: number | null;
+  close12: number | null;    // raw close 12 months back — the income check's yearly yields
+  close24: number | null;    // and 24 months back
   perf: Perf;                // 6m / 1y / 3y / 5y total return
   risk: Risk;                // rolling-12m win rate + worst 5y drawdown
   sellLine: number | null;   // rising support extrapolated to today; null = falling knife
@@ -128,7 +147,7 @@ interface RankedEtf {
 //
 // So Quality here is the same STRUCTURE — an unweighted mean over whatever
 // checks are assessable, exactly as the stock side divides by its own `Count`
-// rather than by 21 — over a checklist that suits a fund. Seven checks:
+// rather than by 21 — over a checklist that suits a fund. Seven checks (and an eighth since 2026-12-15 — see THE EIGHTH CHECK below):
 //
 //   1. the 3PTL reads Buy                            41.0% of the universe pass
 //   2. a sell line is drawable at all                90.9%
@@ -156,6 +175,27 @@ interface RankedEtf {
 // it, it scores 0.43 on its actual record. Net yield still orders funds within
 // a sentiment tier, so income is not ignored — just not double-counted through
 // a number that misrepresents some funds.
+//
+// THE EIGHTH CHECK, 2026-12-15. Doug asked to revisit it: "I think maybe we
+// should." Measured across 475 funds at his 9.9% (on Yahoo's history with its
+// duplicated payments taken out — see lib/sd-distributions.ts): the check
+// as-is passed 69, most of them on gains or capital paid out; a 3-year average
+// yield alone still passed 23, the Cordish Dixon wind-ups and LNAS among them;
+// total return at least matching the yield over one year alone passed 9, and
+// failed every income fund whose price had slipped. The two together, over
+// three years, passed 7 (MAET, MCCL, QYLD, GLOB, MCGG, NNUK, AGX1) — none
+// winding up, none paying out of capital. Doug: "add the combined check".
+//
+//   8. the 3-year average yield is above the borrowing cost, AND the 3-year
+//      total return, per year, at least covered it.
+//
+// Each year's yield is that year's ordinary distributions over the unit price
+// at the end of it. The distributions are STOCK DOCTOR'S, specials left out as
+// its own yield leaves them out, read through the bookmark: Yahoo records many
+// funds' June payments twice. A fund under three years old, or one not yet read
+// from Stock Doctor, is not assessable. The borrowing cost is the scorecard's
+// default, DEFAULT_BORROWING_RATE: its Rates panel is not remembered between
+// visits and this page has none, so a "what if" rate there never reaches here.
 //
 // Quality is a COLUMN, not part of the rank. It sits beside the existing
 // composite so the two can be compared before either is trusted.
@@ -274,6 +314,38 @@ function qualityChecks(f: QualityInput, bench: QualityInput | null): CheckResult
   ];
 }
 
+/** The eighth check — see THE EIGHTH CHECK above. `rows` is the fund's Stock
+ *  Doctor distributions (undefined: not in the read); `read` says whether
+ *  there has been a read at all; `asOf` is when the run's prices were taken. */
+function incomeCheck(
+  f: { perf: Perf; price: number | null; close12: number | null; close24: number | null },
+  rows: DistRow[] | undefined,
+  read: boolean,
+  asOf: number | null,
+  rate: number,
+): CheckResult {
+  const label = `3y average yield above the ${rate}% borrowing cost, covered by total return`;
+  if (!read) return { label, pass: null, detail: "distributions not read from Stock Doctor yet" };
+  if (!rows) return { label, pass: null, detail: "not in the Stock Doctor distributions read" };
+  if (f.perf.r3y == null) return { label, pass: null, detail: "under 3 years old" };
+  if (asOf == null) return { label, pass: null, detail: "re-run the ranking" };
+  const ys = yearlyYields(rows, asOf, [f.price, f.close12, f.close24]);
+  if (ys[0] === null || ys[1] === null || ys[2] === null) {
+    return { label, pass: null, detail: "no unit price one or two years ago — re-run the ranking" };
+  }
+  const [y0, y1, y2] = [ys[0], ys[1], ys[2]];
+  const avg = (y0 + y1 + y2) / 3;
+  const trPa = (Math.pow(Math.max(0, 1 + f.perf.r3y / 100), 1 / 3) - 1) * 100;
+  const pass = avg > rate && trPa >= avg;
+  const why = avg <= rate ? `not above ${rate}%` : trPa < avg ? "paid out more than it returned" : "";
+  return {
+    label,
+    pass,
+    detail: `average ${avg.toFixed(1)}% (this year ${y0.toFixed(1)}, last year ${y1.toFixed(1)}, the year before ${y2.toFixed(1)}); ` +
+      `total return ${trPa.toFixed(1)}% a year${why ? " — " + why : ""}`,
+  };
+}
+
 /** Mean of the assessable checks, 0–1. Null when nothing can be assessed. */
 function qualityScore(checks: CheckResult[]): number | null {
   const scored = checks.filter((c) => c.pass !== null);
@@ -323,8 +395,11 @@ const CONCURRENCY = 3;   // parallel batches — gentle on Yahoo's rate limit
 // Bumped again to v5 the same day for the total-return basis: 103 of 385 stored
 // sentiments are from the raw-price series and would otherwise rank on. And to
 // v6 for the Quality column, whose checks need `risk` and `sellLine` — fields a
-// v5 row doesn't carry, so a restored run would show an empty column.
-const CACHE_KEY = "qav-etf-rankings-v6";
+// v5 row doesn't carry, so a restored run would show an empty column. And v7 on
+// 2026-12-15 for the income check, which needs `close12` / `close24` and the
+// run's own time (`atMs`); Quality is no longer stored, it is worked out on
+// screen, because it now depends on Stock Doctor reads made after the run.
+const CACHE_KEY = "qav-etf-rankings-v7";
 
 async function fetchBatch(codes: string[]): Promise<Record<string, TrendResult>> {
   const res = await fetch("/api/etf-trendline", {
@@ -354,6 +429,12 @@ function fmt(n: number | null | undefined, dp = 2): string {
 }
 
 // Signed one-dp percentage for the performance columns (e.g. "+12.4", "−3.1").
+/** "15 Dec" from an ISO time; the raw string if it does not parse. */
+function fmtDay(iso: string): string {
+  const t = Date.parse(iso);
+  return isNaN(t) ? iso : new Date(t).toLocaleDateString("en-AU", { day: "numeric", month: "short" });
+}
+
 function fmtPct(n: number | null | undefined): string {
   if (n === null || n === undefined || Number.isNaN(n)) return "—";
   const s = n.toFixed(1);
@@ -447,6 +528,8 @@ export default function Page() {
   const [running, setRunning] = useState(false);
   const [done, setDone] = useState(0);
   const [lastRun, setLastRun] = useState<string | null>(null);
+  /** When the run's prices were taken (ms) — the "now" of the income check. */
+  const [runAt, setRunAt] = useState<number | null>(null);
 
   const [sentimentFilter, setSentimentFilter] = useState<Sentiment | "All" | "NoData">("All");
   const [search, setSearch] = useState("");
@@ -526,22 +609,184 @@ export default function Page() {
 
   const total = universe.length;
 
+  // ── Stock Doctor's yields and distributions ────────────────────────────────
+  //
+  // The whole-market export the bookmark brings (lib/sd-market-storage.ts) has
+  // Stock Doctor's own "Div Yield (%)" for 479 of 481 funds; a blank there is
+  // a fund it shows no yield for — one that pays nothing, or only specials —
+  // and counts as 0. The distribution history comes from a separate read
+  // through the bookmark (lib/sd-distributions.ts). Both arrive in other tabs
+  // or by sync, so they are read on mount, on return to the tab, and on any
+  // storage change, like the fund scores above.
+  const [sdMarket, setSdMarket] = useState<StoredSdMarket | null>(null);
+  const [dist, setDist] = useState<StoredSdDistributions | null>(null);
+  const [sdLoaded, setSdLoaded] = useState(false);
+  useEffect(() => {
+    const read = (e?: Event) => {
+      const key = e instanceof StorageEvent ? e.key : null;
+      if (key === null || key === SD_MARKET_STORAGE_KEY) setSdMarket(loadSdMarket());
+      if (key === null || key === SD_DISTRIBUTIONS_KEY) setDist(loadSdDistributions());
+      setSdLoaded(true);
+    };
+    read();
+    const onVisible = () => { if (document.visibilityState === "visible") read(); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("storage", read);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("storage", read);
+    };
+  }, []);
+
+  /** Code -> Stock Doctor's yield (null: listed with no yield). Absent: not in
+   *  the export, or no export on this device — then Yahoo's figure stands. */
+  const sdYields = useMemo(() => {
+    const m = new Map<string, number | null>();
+    if (!sdMarket) return m;
+    try {
+      for (const r of parseStockDoctorText(sdMarket.text)) {
+        const code = String(r.Code ?? "").trim().toUpperCase();
+        if (!code) continue;
+        const v = r["Div Yield (%)"];
+        m.set(code, typeof v === "number" && isFinite(v) ? v : null);
+      }
+    } catch { /* an unreadable export is the same as none */ }
+    return m;
+  }, [sdMarket]);
+
+  // What is on screen: the run's rows with Stock Doctor's yield where it has
+  // the fund, the rank that follows from it, and all eight Quality checks.
+  const shown = useMemo<RankedEtf[]>(() => {
+    const bench = rows.find((r) => r.code === BENCHMARK && !r.error) ?? null;
+    return rows.map((r) => {
+      const inSd = sdYields.has(r.code);
+      const yieldPct = inSd ? (sdYields.get(r.code) ?? 0) : r.yieldPct;
+      const netYield = yieldPct === null ? null : Math.round((yieldPct - (r.mer ?? 0)) * 100) / 100;
+      const yieldSrc: RankedEtf["yieldSrc"] = inSd ? "sd" : r.yieldPct !== null ? "yahoo" : null;
+      const checks = r.error ? [] : [
+        ...qualityChecks(r, bench),
+        incomeCheck(r, dist?.data[r.code], !!dist, runAt, DEFAULT_BORROWING_RATE),
+      ];
+      return {
+        ...r,
+        yieldPct,
+        netYield,
+        yieldSrc,
+        yahooYield: r.yieldPct,
+        qavScore: r.error ? null : compositeScore(r.sentiment, netYield),
+        qualityChecks: checks,
+        quality: qualityScore(checks),
+      };
+    });
+  }, [rows, sdYields, dist, runAt]);
+
+  // Reading the distributions: the listening Stock Doctor tab (the one whose
+  // bookmark opened this tab) fetches every fund's table and posts it back.
+  const [distBusy, setDistBusy] = useState(false);
+  const [distMsg, setDistMsg] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const latest = useRef({ universe, sdYields });
+  latest.current = { universe, sdYields };
+
+  const readDistributions = useCallback(async (auto: boolean) => {
+    if (busyRef.current) return;
+    const { universe: u, sdYields: y } = latest.current;
+    // Only the funds Stock Doctor lists, when its export is here to say which.
+    const codes = u.map((e) => e.code).filter((c) => y.size === 0 || y.has(c));
+    const bridge = await pingBridge();
+    if (!bridge) {
+      if (!auto) {
+        setDistMsg("Stock Doctor is not connected to this tab. On Stock Doctor’s Stock Filter page click your QAV bookmark, come to this page from the scorecard tab it opens, then press Refresh again.");
+      }
+      return;
+    }
+    busyRef.current = true;
+    setDistBusy(true);
+    setDistMsg(`Reading distributions from Stock Doctor… 0/${codes.length}`);
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const res = await new Promise<BridgeDistResult | "old" | "timeout">((resolve) => {
+      let started = false;
+      const finish = (v: BridgeDistResult | "old" | "timeout") => {
+        window.removeEventListener("message", onMsg);
+        clearTimeout(noStart);
+        clearTimeout(giveUp);
+        resolve(v);
+      };
+      const onMsg = (e: MessageEvent) => {
+        const d: unknown = e.data;
+        if (e.origin !== SD_ORIGIN || e.source !== bridge || !isBridgeDistMessage(d, id)) return;
+        if (d.type === "qav-distributions-progress") {
+          started = true;
+          setDistMsg(`Reading distributions from Stock Doctor… ${d.done}/${d.total}`);
+        } else {
+          finish(d);
+        }
+      };
+      window.addEventListener("message", onMsg);
+      // The bookmark answers at once when it starts. A bookmark from before
+      // 15 Dec still answers the ping but never this, so silence means an old
+      // one (allowing for a history read already queued ahead of it).
+      const noStart = setTimeout(() => { if (!started) finish("old"); }, 45_000);
+      const giveUp = setTimeout(() => finish("timeout"), 6 * 60_000);
+      if (!requestDistributionsVia(bridge, codes, id)) finish("timeout");
+    });
+    busyRef.current = false;
+    setDistBusy(false);
+    if (res === "old") {
+      setDistMsg("Your Stock Doctor bookmark is from before 15 Dec 2026 and cannot read distributions. Drag the new one from the scorecard (“Stock Doctor bookmark”), click it on Stock Doctor’s Stock Filter page, then press Refresh.");
+      return;
+    }
+    if (res === "timeout") { setDistMsg("Stock Doctor did not finish answering. Press Refresh to try again."); return; }
+    if (res.signedOut) { setDistMsg("Stock Doctor has signed you out. Sign in there, click the bookmark again, then press Refresh."); return; }
+    const data = cleanData(res.data);
+    const failed = Array.isArray(res.failed) ? res.failed.filter((c) => typeof c === "string") : [];
+    if (Object.keys(data).length === 0) { setDistMsg("Stock Doctor returned no distributions; nothing was changed."); return; }
+    // A fund whose request failed this time keeps what the last read had.
+    const prev = loadSdDistributions();
+    for (const c of failed) if (prev?.data[c] && !data[c]) data[c] = prev.data[c];
+    const next: StoredSdDistributions = { readAt: new Date().toISOString(), data };
+    const kept = saveSdDistributions(next);
+    setDist(next);
+    setDistMsg(
+      `Read ${Object.keys(data).length} funds’ distributions from Stock Doctor.` +
+      (failed.length ? ` ${failed.length} did not answer (${failed.slice(0, 8).join(", ")}${failed.length > 8 ? "…" : ""}) — press Refresh to retry them.` : "") +
+      (kept ? "" : " This browser is full, so the read is not kept after this visit."),
+    );
+  }, []);
+
+  // When this tab is connected to Stock Doctor and the last read is over a
+  // week old (or there is none), read again without being asked. Once per
+  // visit; when it is not connected, it stays quiet — the button explains.
+  const autoTried = useRef(false);
+  useEffect(() => {
+    if (!sdLoaded || autoTried.current) return;
+    autoTried.current = true;
+    const age = dist ? Date.now() - Date.parse(dist.readAt) : Infinity;
+    if (age < 7 * 24 * 3600 * 1000) return;
+    // Not cleared on re-render: a tab coming back into view re-reads the
+    // stores, and that must not cancel the one attempt this visit makes.
+    setTimeout(() => { void readDistributions(true); }, 800);
+  }, [sdLoaded, dist, readDistributions]);
+
   // Restore the last run from localStorage on mount.
   useEffect(() => {
     try {
       const raw = localStorage.getItem(CACHE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as { at: string; rows: RankedEtf[] };
+        const parsed = JSON.parse(raw) as { at: string; atMs?: number; rows: RankedEtf[] };
         // Defensively default the fields added after a given cache version, so
         // an older row renders as "no reading" instead of throwing on access.
         setRows(parsed.rows.map((r) => ({
           ...r,
           perf: r.perf ?? EMPTY_PERF,
           risk: r.risk ?? EMPTY_RISK,
-          qualityChecks: r.qualityChecks ?? [],
-          quality: r.quality ?? null,
+          close12: r.close12 ?? null,
+          close24: r.close24 ?? null,
+          qualityChecks: [],
+          quality: null,
         })));
         setLastRun(parsed.at);
+        setRunAt(typeof parsed.atMs === "number" ? parsed.atMs : null);
       }
     } catch { /* ignore */ }
   }, []);
@@ -602,6 +847,8 @@ export default function Page() {
         perf: r.perf ?? EMPTY_PERF,
         risk: r.risk ?? EMPTY_RISK,
         sellLine: r.sellLine ?? null,
+        close12: r.close12 ?? null,
+        close24: r.close24 ?? null,
         avgDailyValue: r.avgDailyValue ?? null,
         qavScore: r.error ? null : compositeScore(sentiment, netYield),
         note: r.note ?? r.error ?? "",
@@ -612,33 +859,33 @@ export default function Page() {
       };
     });
 
-    const benchRow = base.find((b) => b.code === BENCHMARK && !b.error) ?? null;
-    const ranked: RankedEtf[] = base.map((row) => {
-      const checks = row.error ? [] : qualityChecks(row, benchRow);
-      return { ...row, qualityChecks: checks, quality: qualityScore(checks) };
-    });
+    // Yield, rank and Quality are worked out on screen (`shown`), from these
+    // rows plus Stock Doctor's figures, which can arrive after the run.
+    const ranked: RankedEtf[] = base.map((row) => ({ ...row, qualityChecks: [], quality: null }));
 
-    const at = new Date().toLocaleString("en-AU");
+    const atMs = Date.now();
+    const at = new Date(atMs).toLocaleString("en-AU");
     setRows(ranked);
     setLastRun(at);
+    setRunAt(atMs);
     try {
-      localStorage.setItem(CACHE_KEY, JSON.stringify({ at, rows: ranked }));
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ at, atMs, rows: ranked }));
     } catch { /* quota — ignore */ }
     setRunning(false);
   }
 
   // Rank position (1-based) by composite score, computed once over all rows.
   const rankByCode = useMemo(() => {
-    const sorted = [...rows]
+    const sorted = [...shown]
       .filter((r) => r.qavScore !== null)
       .sort((a, b) => (b.qavScore ?? 0) - (a.qavScore ?? 0));
     const m = new Map<string, number>();
     sorted.forEach((r, i) => m.set(r.code, i + 1));
     return m;
-  }, [rows]);
+  }, [shown]);
 
   const view = useMemo(() => {
-    let v = rows;
+    let v = shown;
     // "No data" rows are those the engine couldn't classify (insufficient price
     // history, <12 monthly bars, or a failed fetch) — they carry an error and a
     // null sentiment, so they need their own filter branch.
@@ -694,16 +941,16 @@ export default function Page() {
       }
       return 0;
     });
-  }, [rows, sentimentFilter, search, minAdt, sortLevels, rankByCode, qavListOnly, fundScores, kindFilter]);
+  }, [shown, sentimentFilter, search, minAdt, sortLevels, rankByCode, qavListOnly, fundScores, kindFilter]);
 
   const counts = useMemo(() => {
     const c = { Buy: 0, Watch: 0, Josephine: 0, Sell: 0, errored: 0 };
-    for (const r of rows) {
+    for (const r of shown) {
       if (r.error) c.errored++;
       else if (r.sentiment) c[r.sentiment]++;
     }
     return c;
-  }, [rows]);
+  }, [shown]);
 
   function toggleSort(k: SortKey) {
     setSortLevels((levels) => nextSortLevels(levels, k));
@@ -728,8 +975,9 @@ export default function Page() {
         <p className="mt-1 text-sm text-gray-600">
           {total} ASX funds — {total - LIC_CODES.size} ETFs and {LIC_CODES.size} listed investment
           companies — ranked by Tony Kynaston&rsquo;s 3-Point Trendline trend, then by net
-          distribution yield (yield − management fee). Trend, yield and returns are live from Yahoo
-          Finance; ETF fees are from marketindex.com.au. Most LICs have no fee on file, so their
+          distribution yield (yield − management fee). Trend and returns are live from Yahoo
+          Finance; yields and distributions are Stock Doctor&rsquo;s, brought by your bookmark
+          (below); ETF fees are from marketindex.com.au. Most LICs have no fee on file, so their
           net yield is their gross yield.
         </p>
         <p className="mt-2 text-xs text-gray-500">
@@ -740,11 +988,13 @@ export default function Page() {
           will show.
         </p>
         <p className="mt-1 text-xs text-gray-500">
-          <span className="font-semibold">Quality</span> is a separate pass rate over seven checks
+          <span className="font-semibold">Quality</span> is a separate pass rate over eight checks
           — 3PTL Buy, a drawable sell line, MER at or below the universe median, 1y and long-run
           total return beating {BENCHMARK}, {Math.round(CONSISTENCY_BAR * 100)}% of rolling 12-month
-          windows positive, and a shallower 5-year drawdown than {BENCHMARK}. Hover a score to see
-          each check. It is <em>not</em> part of the rank.
+          windows positive, a shallower 5-year drawdown than {BENCHMARK}, and a 3-year average yield
+          above the {DEFAULT_BORROWING_RATE}% borrowing cost that the fund&rsquo;s 3-year total return
+          covered (so it was not paid out of capital). Hover a score to see each check. It
+          is <em>not</em> part of the rank.
         </p>
         {/* Funds beyond the bundled universe, by where they came from: the two
             sources differ in what they bring — the Market Index list has a fee,
@@ -798,6 +1048,38 @@ export default function Page() {
             <div className="h-full bg-indigo-500 transition-all" style={{ width: `${pct}%` }} />
           </div>
         )}
+      </div>
+
+      {/* Where the yields come from, and the Stock Doctor distributions read
+          the income check uses. */}
+      <div className="-mt-3 mb-6 text-xs text-gray-500">
+        <p>
+          Yields:{" "}
+          {sdYields.size > 0 && sdMarket ? (
+            <>Stock Doctor&rsquo;s, from the whole-market export of {fmtDay(sdMarket.loadedAt)}.</>
+          ) : (
+            <span className="text-amber-700">
+              Yahoo&rsquo;s — click your QAV bookmark on Stock Doctor to use Stock Doctor&rsquo;s.
+              Yahoo double-counts some funds&rsquo; June distributions.
+            </span>
+          )}{" "}
+          Distribution history:{" "}
+          {dist ? (
+            <>read from Stock Doctor {fmtDay(dist.readAt)} ({Object.keys(dist.data).length} funds).</>
+          ) : (
+            <>not read from Stock Doctor yet, so the income check is not assessed.</>
+          )}{" "}
+          <button
+            type="button"
+            onClick={() => { void readDistributions(false); }}
+            disabled={distBusy}
+            className="text-indigo-600 underline hover:text-indigo-800 disabled:opacity-50"
+            title="Read every fund's distributions from Stock Doctor through your QAV bookmark (about a minute)"
+          >
+            {distBusy ? "reading…" : "Refresh from Stock Doctor"}
+          </button>
+        </p>
+        {distMsg && <p className="mt-1 text-gray-700">{distMsg}</p>}
       </div>
 
       {rows.length > 0 && (
@@ -1009,7 +1291,19 @@ export default function Page() {
                       )}
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-gray-700">{fmt(r.price)}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-gray-700">{fmt(r.yieldPct, 1)}</td>
+                    <td
+                      className={`px-3 py-2 text-right tabular-nums ${r.yieldSrc === "yahoo" ? "italic text-gray-400" : "text-gray-700"}`}
+                      title={
+                        r.yieldSrc === "sd"
+                          ? (r.yieldPct ? "Stock Doctor’s yield" : "Stock Doctor shows no yield: the fund pays nothing, or only special distributions") +
+                            (r.yahooYield != null ? ` (Yahoo: ${r.yahooYield.toFixed(1)}%)` : "")
+                          : r.yieldSrc === "yahoo"
+                            ? "Yahoo’s figure: not in your Stock Doctor export. Yahoo double-counts some funds’ June distributions."
+                            : undefined
+                      }
+                    >
+                      {fmt(r.yieldPct, 1)}
+                    </td>
                     <td className="px-3 py-2 text-right tabular-nums text-gray-500">{fmt(r.mer, 2)}</td>
                     <td className="px-3 py-2 text-right tabular-nums font-semibold text-gray-900">{fmt(r.netYield, 2)}</td>
                     <td className={`px-3 py-2 text-right tabular-nums ${perfColor(r.perf.r6m)}`}>{fmtPct(r.perf.r6m)}</td>

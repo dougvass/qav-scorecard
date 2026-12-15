@@ -710,8 +710,9 @@ function SdBookmarklet({ compact }: { compact?: boolean }) {
         to your bookmarks bar. Then, on Stock Doctor&apos;s <em>Stock Filter</em> page, click it: it runs{" "}
         <strong>{SD_FILTER_NAME}</strong>, fetches the export and loads it here — no file, no upload.
         It also brings Stock Doctor&apos;s whole market for the code lookup (it doesn&apos;t change the
-        table), and it reads PE and equity history for the lookup&apos;s <em>Read history</em> button.
-        A bookmark dragged before 12 Dec 2026 does neither: drag this one again and delete the old one.
+        table), it reads PE and equity history for the lookup&apos;s <em>Read history</em> button, and
+        it reads fund distributions for the ETF &amp; LIC page. A bookmark dragged before 15 Dec 2026
+        cannot read distributions: drag this one again and delete the old one.
         {compact && (
           <button onClick={() => setOpen(false)} className="ml-2 underline text-indigo-500 hover:text-indigo-700">hide</button>
         )}

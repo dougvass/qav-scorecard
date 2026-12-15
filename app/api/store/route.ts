@@ -57,6 +57,7 @@ const ALLOWED_KEYS = new Set([
   "qav_market_v1",
   "qav_sdmarket_v1",
   "qav_lookup_history_v1",
+  "qav_sd_distributions_v1",
 ]);
 
 /** Generous for the largest store (Stock Doctor's whole-market export is ~0.9MB

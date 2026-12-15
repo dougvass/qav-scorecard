@@ -211,6 +211,12 @@ async function fetchMonthly(code: string): Promise<{
     const adjQ = ((result.indicators as Record<string, unknown>)?.adjclose as Record<string, unknown>[])?.[0] as Record<string, number[]> | undefined;
     if (!ts || !q) return EMPTY;
 
+    // NOT what the ETF page shows any more, where Stock Doctor has the fund:
+    // Yahoo records many ASX funds' period-end distribution twice (30 June AND
+    // 1 July), which doubled 19 funds' yields — see lib/sd-distributions.ts.
+    // The page now takes Stock Doctor's yield and history and falls back to
+    // this figure only for a fund Stock Doctor does not cover.
+    //
     // Trailing-12-month distributions per unit — summed from the chart API's own
     // dividend events (we already request events=div), so the ETF distribution
     // yield comes from the SAME fetch as the price bars (no extra Yahoo request).
@@ -478,6 +484,26 @@ function classifyBothBases(
   };
 }
 
+/**
+ * The RAW close `months` before the latest bar's month — what a unit cost a
+ * year or two ago, for the yearly yields in the ETF page's income check
+ * (lib/sd-distributions.ts: each year's distributions over the price then).
+ * Same reach rule as totalReturn: the latest bar on or before that month, and
+ * null if that is more than two months short of it.
+ */
+function closeMonthsBack(bars: V3Bar[], months: number): number | null {
+  if (!bars.length) return null;
+  const ord = (s: string) => { const [y, m] = s.split("-").map(Number); return y * 12 + (m - 1); };
+  const target = ord(bars[bars.length - 1].date) - months;
+  let base: V3Bar | null = null;
+  for (const b of bars) {
+    if (ord(b.date) <= target) base = b;
+    else break;
+  }
+  if (!base || target - ord(base.date) > 2) return null;
+  return base.close;
+}
+
 async function processCode(code: string) {
   const [monthly, daily] = await Promise.all([fetchMonthly(code), fetchDaily(code)]);
   const { bars, trBars, divTTM, perf, risk } = monthly;
@@ -492,6 +518,7 @@ async function processCode(code: string) {
   // Raw price on purpose: that is what a unit actually costs today.
   const yieldPct = price > 0 ? Math.round((divTTM / price) * 1000) / 10 : null;
   return { ...shape(result, basis), priceSentiment, price, yieldPct, perf, risk,
+           close12: closeMonthsBack(bars, 12), close24: closeMonthsBack(bars, 24),
            avgDailyValue: daily.avgDailyValue, months: bars.length };
 }
 
@@ -546,6 +573,8 @@ export async function GET(request: Request) {
     classified_last_month_close: basis === "totalReturn" && scaled ? scaled.lmc : daily.prevMonthClose,
     div_ttm: divTTM,
     yield_pct: yieldPct,
+    close_12m_ago: closeMonthsBack(bars, 12),
+    close_24m_ago: closeMonthsBack(bars, 24),
     perf,
     risk,
     oldest: series[0]?.date,
