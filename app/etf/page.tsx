@@ -429,8 +429,10 @@ function fmt(n: number | null | undefined, dp = 2): string {
 
 // Signed one-dp percentage for the performance columns (e.g. "+12.4", "−3.1").
 // Stock Doctor's request limit — see STOCK DOCTOR'S LIMIT in the page.
-const DIST_BATCH = 100;
-const DIST_GAP_MS = 11 * 60_000;
+const DIST_BATCH = 40;
+const DIST_GAP_MS = 30 * 60_000;
+/** After Stock Doctor refuses, nothing until an hour past the time it gives. */
+const DIST_COOL_MS = 60 * 60_000;
 const DIST_STALE_MS = 7 * 24 * 3600_000;
 /** When the next batch may start (ms). This browser only, not synced: it is
  *  this Stock Doctor session's limit, and a reload must not reset it. */
@@ -695,7 +697,7 @@ export default function Page() {
           dist?.data[r.code],
           !dist ? "distributions not read from Stock Doctor yet"
             : dist.at[r.code] ? "Stock Doctor shows no distribution table for it"
-            : "not read from Stock Doctor yet — read 100 funds at a time",
+            : "not read from Stock Doctor yet — read 40 funds at a time",
           runAt,
           DEFAULT_BORROWING_RATE,
         ),
@@ -717,15 +719,17 @@ export default function Page() {
   // bookmark opened this tab) fetches each fund's table and posts it back.
   //
   // STOCK DOCTOR'S LIMIT, found 15 Dec 2026 when a read of all 529 funds at
-  // once stopped at 136: about 150 requests in any ten minutes, then "Too many
-  // requests" to everything — his own browsing included — until the ten
-  // minutes are up. So a read is a BATCH of 100, and the next may not start
-  // until eleven minutes after the last one did, or after the time Stock Doctor
-  // gives if it did hit the limit. That time is kept in this browser, so a
-  // reload cannot start a batch early. While this tab and the Stock Doctor tab
-  // stay open the batches carry on by themselves until every fund is read.
-  // Never-read funds go first, highest Stock Doctor yield first (the ones the
-  // 9.9% test can pass), then the oldest reads once they are a week old.
+  // once stopped at 136. Its message says "the maximum number of requests per
+  // 10 minutes", and it then refuses everything — his own browsing included.
+  // It is stricter than that reads: a batch of 100 eleven minutes after the
+  // block lifted got 9 through and a 19-minute block, so the limit looks to
+  // tighten after a breach. Hence a small BATCH of 40, the next no sooner than
+  // thirty minutes after the last one started, and after a refusal nothing at
+  // all until an hour past the time Stock Doctor gives. Those times are kept
+  // in this browser, so a reload cannot start a batch early. While this tab
+  // and the Stock Doctor tab stay open the batches carry on by themselves —
+  // never after a refusal. Never-read funds go first, highest Stock Doctor
+  // yield first (the ones the 9.9% test can pass), then reads a week old.
   const [distBusy, setDistBusy] = useState(false);
   const [distMsg, setDistMsg] = useState<string | null>(null);
   const [nextAt, setNextAt] = useState<number | null>(null);
@@ -787,8 +791,8 @@ export default function Page() {
     }
     const wait = distNotBefore() - Date.now();
     if (wait > 0) {
-      setDistMsg(`Stock Doctor allows about 150 requests in ten minutes, so distributions are read 100 funds at a time, eleven minutes apart. The next batch starts at ${fmtTime(Date.now() + wait)} — keep this tab and the Stock Doctor tab open.`);
-      scheduleNext(wait);
+      setDistMsg(`Stock Doctor limits how often it can be asked, so distributions are read ${DIST_BATCH} funds at a time, at least half an hour apart. The next batch can start at ${fmtTime(Date.now() + wait)}${wait < 2 * DIST_GAP_MS ? " — keep this tab and the Stock Doctor tab open" : ""}.`);
+      if (wait <= DIST_GAP_MS) scheduleNext(wait);
       return;
     }
     const batch = todo.slice(0, DIST_BATCH);
@@ -837,7 +841,7 @@ export default function Page() {
     const missing = strs(res.missing);
     const failed = strs(res.failed);
     const retryAt = res.throttled ? parseSdTime(res.retryAfter) : null;
-    if (res.throttled) setDistNotBefore(Math.max(startedAt + DIST_GAP_MS, (retryAt ?? startedAt + DIST_GAP_MS) + 60_000));
+    if (res.throttled) setDistNotBefore(Math.max(retryAt ?? 0, Date.now()) + DIST_COOL_MS);
     const n = Object.keys(got).length + missing.length;
     if (n === 0 && !res.throttled) { setDistMsg("Stock Doctor returned no distributions; nothing was changed."); return; }
     // Merged into what is kept: a fund not read this time keeps its last read.
@@ -854,10 +858,10 @@ export default function Page() {
     const left = pending(next, false).length;
     let msg = `Read ${n} funds from Stock Doctor — ${done} of ${all.length} now read.`;
     if (res.throttled) {
-      msg += ` Stock Doctor’s ten-minute request limit was reached${res.retryAfter ? ` (it answers again after ${res.retryAfter})` : ""}.`;
+      msg += ` Stock Doctor’s request limit was reached${res.retryAfter ? ` (it answers again after ${res.retryAfter})` : ""}, so reading has stopped; it carries on from ${fmtTime(distNotBefore())} the next time you open this page from Stock Doctor.`;
     }
     if (failed.length) msg += ` ${failed.length} did not answer and will be tried again.`;
-    if (left > 0) {
+    if (left > 0 && !res.throttled) {
       const wait2 = distNotBefore() - Date.now();
       msg += ` ${left} to go: the next batch starts at ${fmtTime(Date.now() + Math.max(wait2, 0))} — keep this tab and the Stock Doctor tab open.`;
       scheduleNext(wait2);
@@ -1187,7 +1191,7 @@ export default function Page() {
           {dist ? (
             <>
               {readCount} of {readableCount} funds read from Stock Doctor (latest {fmtDay(dist.readAt)}).
-              {nextAt && !distBusy && <> Next batch of 100 at {fmtTime(nextAt)}.</>}
+              {nextAt && !distBusy && <> Next batch of {DIST_BATCH} at {fmtTime(nextAt)}.</>}
             </>
           ) : (
             <>not read from Stock Doctor yet, so the income check is not assessed.</>
@@ -1197,7 +1201,7 @@ export default function Page() {
             onClick={() => { void readDistributions(true); }}
             disabled={distBusy}
             className="text-indigo-600 underline hover:text-indigo-800 disabled:opacity-50"
-            title="Read the next 100 funds' distributions from Stock Doctor through your QAV bookmark. Stock Doctor allows about 150 requests in ten minutes, so batches run eleven minutes apart."
+            title="Read the next 40 funds' distributions from Stock Doctor through your QAV bookmark. Stock Doctor limits how often it can be asked, so batches run at least half an hour apart."
           >
             {distBusy ? "reading…" : "Refresh from Stock Doctor"}
           </button>

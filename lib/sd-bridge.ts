@@ -83,13 +83,15 @@
  *     plain fetch in his signed-in session. A progress message goes back every
  *     twenty funds, and one at the start, so the page can tell an old bookmark
  *     (which never answers) from a slow one.
- *     STOCK DOCTOR'S LIMIT. It allows about 150 requests in any ten minutes,
- *     then answers "Too many requests" to everything — his own browsing too —
- *     until the ten minutes are up. The first read of all 529 funds at once
- *     ran into it after 136 (15 Dec 2026). So the page asks for 100 at a time,
- *     eleven minutes apart; this reads no more than 120 per request whatever
- *     it is asked; and it stops at the first "Too many requests" page and says
- *     so (`throttled`), rather than spending the rest of the list on it.
+ *     STOCK DOCTOR'S LIMIT. Its refusal says "the maximum number of requests
+ *     per 10 minutes", and then it answers "Too many requests" to everything —
+ *     his own browsing too. The first read of all 529 funds at once ran into
+ *     it after 136 (15 Dec 2026); a batch of 100 after the block lifted got 9
+ *     through and a longer block, so it tightens after a breach. So the page
+ *     asks for 40 at a time, half an hour apart, and stops for an hour past
+ *     any refusal; this reads no more than 50 per request whatever it is
+ *     asked; and it stops at the first "Too many requests" page and says so
+ *     (`throttled`), rather than spending the rest of the list on it.
  *   An older bookmark's listener is already installed on a Stock Doctor page
  *   that has not been reloaded; the new bookmark then adds a listener for this
  *   request alone, so the older one's history reads are not doubled.
@@ -413,11 +415,11 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
     var enqueue = function (fn) { window.__qavQueue = window.__qavQueue.then(fn).catch(function () {}); };
     // FUND DISTRIBUTIONS: each code's table from the request Stock Doctor's own
     // dividend page makes. The last four years only; the page keeps three.
-    // Stock Doctor allows only so many requests in ten minutes (about 150) and
-    // then answers every one with a "Too many requests" page until the ten
-    // minutes are up. So the QAV page asks for 100 at a time, this reads at
-    // most 120 whatever it is asked, two at a time, and it stops at the first
-    // such page rather than going on into the limit.
+    // Stock Doctor allows only so many requests in ten minutes and then answers
+    // every one with a "Too many requests" page for a while — longer after a
+    // repeat. So the QAV page asks for 40 at a time, this reads at most 50
+    // whatever it is asked, two at a time, and it stops at the first such page
+    // rather than going on into the limit.
     var readDist = async function (src, rid, dcodes) {
       var data = {}, missing = [], failed = [], gone = false, slow = false, retry = "", k = 0, done = 0, total = dcodes.length;
       var cut = new Date(); cut.setFullYear(cut.getFullYear() - 4);
@@ -472,7 +474,7 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
       window.addEventListener("message", function (e) {
         if (e.origin !== QAV || !e.data || !e.source || e.data.type !== "qav-distributions-request" || !Array.isArray(e.data.codes)) return;
         var src = e.source, rid = String(e.data.id || "").slice(0, 64);
-        var dcodes = e.data.codes.map(String).filter(function (c) { return /^[A-Z0-9]{2,6}$/.test(c); }).slice(0, 120);
+        var dcodes = e.data.codes.map(String).filter(function (c) { return /^[A-Z0-9]{2,6}$/.test(c); }).slice(0, 50);
         enqueue(function () { return readDist(src, rid, dcodes); });
       });
     }
