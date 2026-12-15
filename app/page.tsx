@@ -17,7 +17,7 @@ import {
 } from "@/lib/lookup-history-storage";
 import {
   AccountStatus, SyncStatus, setSynced, authStatus, signIn, signOut, syncNow,
-  getSyncStatus, onSyncStatus,
+  getSyncStatus, onSyncStatus, noteHistoryUpload,
 } from "@/lib/server-store";
 import { PHASE2_STORAGE_KEY, StoredPhase2, Phase2Entry, monthsOld, STALE_MONTHS, scorePeHiLoLive } from "@/lib/phase2-storage";
 import { BUYBACK_STORAGE_KEY, StoredBuybacks } from "@/lib/buyback-storage";
@@ -727,6 +727,61 @@ function SdBookmarklet({ compact }: { compact?: boolean }) {
 }
 
 /**
+ * Storage fix 1 (2026-12-15): say plainly when this device is not syncing.
+ *
+ * The sign-in is a fixed 180 days and is never renewed, so one day it simply
+ * lapses — and until now the only sign was a "Sign in" button in the corner,
+ * while edits quietly stayed on this one device. Three cases:
+ *   - signed out with data on screen: red, the changes are going nowhere;
+ *   - signed in, but the server refused this session mid-visit: red;
+ *   - the sign-in ends within a fortnight: amber, with how to restart it.
+ * The start screen has its own sign-in card, so the first case waits for data.
+ */
+function SignInBanner({
+  account, sync, hasData,
+}: { account: AccountStatus | null; sync: SyncStatus; hasData: boolean }) {
+  if (!account?.configured) return null;
+  const red = "bg-red-50 border border-red-200 text-red-800 px-5 py-3 rounded-xl text-sm flex items-start gap-2";
+  if (!account.signedIn) {
+    if (!hasData) return null;
+    return (
+      <div className={red} role="alert">
+        <Lock className="w-4 h-4 mt-0.5 shrink-0" />
+        <span>
+          <strong>Signed out on this device.</strong> Changes you make here — holdings, overrides, a new CSV — are
+          saved in this browser only and are not reaching the server or your other devices, and nothing new is
+          added to the QAV history on the server. Sign in (top right) to sync.
+        </span>
+      </div>
+    );
+  }
+  if (!sync.enabled && sync.error) {
+    return (
+      <div className={red} role="alert">
+        <Lock className="w-4 h-4 mt-0.5 shrink-0" />
+        <span><strong>Sync is off.</strong> {sync.error} Until then, changes stay in this browser only.</span>
+      </div>
+    );
+  }
+  const ends = account.expiresAt ? Date.parse(account.expiresAt) : NaN;
+  const days = Math.ceil((ends - Date.now()) / 86_400_000);
+  if (Number.isFinite(days) && days <= 14) {
+    const on = new Date(ends).toLocaleDateString("en-AU", { weekday: "short", day: "numeric", month: "short" });
+    return (
+      <div className="bg-amber-50 border border-amber-200 text-amber-900 px-5 py-3 rounded-xl text-sm flex items-start gap-2" role="status">
+        <Lock className="w-4 h-4 mt-0.5 shrink-0" />
+        <span>
+          <strong>Your sign-in on this device ends {on}</strong> ({days <= 1 ? "within a day" : `in ${days} days`}).
+          After that, sync and the server&apos;s QAV history stop here until you sign in again. To restart the 180
+          days now: open the Synced button (top right), Sign out, then sign in with your passcode.
+        </span>
+      </div>
+    );
+  }
+  return null;
+}
+
+/**
  * Sign in with the passcode, and say whether this browser is in step with the
  * server. Renders nothing at all until a passcode has been set on the server —
  * with none there is nothing to sign in to, and the app is browser-only as it
@@ -769,26 +824,39 @@ function AccountControl({
     const when = sync.lastSyncAt
       ? new Date(sync.lastSyncAt).toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" })
       : null;
+    const historyNote = sync.historyFailures
+      ? `${sync.historyFailures} day${sync.historyFailures === 1 ? "" : "s"} of QAV history did not reach the server — kept on this device and re-sent next visit.`
+      : null;
+    const problem = sync.error ?? historyNote;
+    const until = account.expiresAt
+      ? new Date(account.expiresAt).toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" })
+      : null;
     return (
       <div className="relative">
         <button
           onClick={() => setOpen((v) => !v)}
           className={`flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border transition-colors ${
-            sync.error
+            problem
               ? "text-amber-800 bg-amber-50 border-amber-200 hover:bg-amber-100"
               : "text-sky-700 bg-sky-50 border-sky-200 hover:bg-sky-100"
           }`}
-          title={sync.error ?? "Your CSV, Phase 2, 3PTL run, holdings and overrides are stored on the server and shared across your devices."}
+          title={problem ?? "Your CSV, Phase 2, 3PTL run, holdings and overrides are stored on the server and shared across your devices."}
         >
           <Cloud className={`w-4 h-4 ${sync.busy ? "animate-pulse" : ""}`} />
-          {sync.busy ? "Syncing…" : sync.error ? "Not synced" : when ? `Synced ${when}` : "Synced"}
+          {sync.busy ? "Syncing…" : sync.error ? "Not synced" : historyNote ? "History not saved" : when ? `Synced ${when}` : "Synced"}
         </button>
         {open && (
-          <div className="absolute right-0 top-full mt-1 z-50 w-64 max-w-[calc(100vw-2rem)] rounded-lg border border-gray-200 bg-white p-3 shadow-lg text-sm space-y-2">
+          <div className="absolute right-0 top-full mt-1 z-50 w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-gray-200 bg-white p-3 shadow-lg text-sm space-y-2">
             {sync.error && <p className="text-xs text-amber-700">{sync.error}</p>}
+            {historyNote && <p className="text-xs text-amber-700">{historyNote}</p>}
             <p className="text-xs text-gray-500">
               Stored on the server behind your passcode, so this opens the same on every device you sign in on.
             </p>
+            {until && (
+              <p className="text-xs text-gray-500">
+                Signed in on this device until {until}. Signing out and in again starts a fresh 180 days.
+              </p>
+            )}
             <div className="flex items-center gap-3">
               <button
                 onClick={() => { setOpen(false); onSyncNow?.(); }}
@@ -1198,8 +1266,11 @@ export default function HomePage() {
               body: JSON.stringify({ date: d, rows }),
             })
               // Now held by the server, so a later save may let it age out here.
-              .then((r) => { if (r.ok) for (const row of rows) seen.add(pointKey(row.code, d)); })
-              .catch(() => {});
+              .then((r) => {
+                noteHistoryUpload(d, r.ok);
+                if (r.ok) for (const row of rows) seen.add(pointKey(row.code, d));
+              })
+              .catch(() => noteHistoryUpload(d, false));
           }
         } else {
           saveLocalHistory(base);
@@ -1250,20 +1321,21 @@ export default function HomePage() {
         return merged;
       });
 
-      // Best-effort server write; failure is silent by design — the local
-      // mirror already holds the snapshot and the next run re-sends it.
+      // Best-effort server write: the local mirror already holds the snapshot
+      // and the next visit re-sends whatever the server lacks. A failure is no
+      // longer silent, though — the sync badge counts it (storage fix 2).
       fetch("/api/history", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ date: d, rows }),
       })
-        .then((r) => r.ok ? r.json() : null)
+        .then((r) => { noteHistoryUpload(d, r.ok); return r.ok ? r.json() : null; })
         .then((j) => {
           if (j && typeof j.configured === "boolean") setHistoryConfigured(j.configured);
           if (j?.configured && historyOnServer.current)
             for (const r of rows) historyOnServer.current.add(pointKey(r.code, d));
         })
-        .catch(() => {});
+        .catch(() => noteHistoryUpload(d, false));
     }, 2500);
   }, []);
 
@@ -2923,6 +2995,7 @@ export default function HomePage() {
       </header>
 
       <main className="max-w-screen-2xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6 sm:space-y-8">
+        <SignInBanner account={account} sync={syncStatus} hasData={!!allStocks} />
         {error && (
           <div className="bg-red-50 border border-red-200 text-red-700 px-5 py-3 rounded-xl text-sm">
             {error}

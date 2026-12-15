@@ -1,7 +1,7 @@
 /**
  * Sign in / out with the passcode. See lib/server-auth.ts for the design.
  *
- *   GET    /api/auth   -> { configured, signedIn }
+ *   GET    /api/auth   -> { configured, signedIn, expiresAt }
  *   GET    /api/auth?selftest=1 -> { ok, steps }   (checks the session code
  *                                  with a throwaway key; reveals nothing)
  *   POST   /api/auth   { passcode } -> sets the session cookie
@@ -11,7 +11,7 @@
  * sign in to and the app keeps everything in the browser as before.
  */
 import {
-  authConfigured, signedIn, passcodeMatches, issueToken, previewSandbox, authSelfTest,
+  authConfigured, signedIn, passcodeMatches, issueToken, previewSandbox, authSelfTest, sessionExpiresAt,
   sessionCookie, clearedCookie, tooManyFailures, recordFailure,
 } from "@/lib/server-auth";
 
@@ -25,7 +25,10 @@ export async function GET(request: Request) {
     return Response.json(authSelfTest(), { headers: NO_STORE });
   }
   return Response.json(
-    { configured: authConfigured(), signedIn: signedIn(request), sandbox: previewSandbox() },
+    {
+      configured: authConfigured(), signedIn: signedIn(request), sandbox: previewSandbox(),
+      expiresAt: sessionExpiresAt(request),
+    },
     { headers: NO_STORE },
   );
 }

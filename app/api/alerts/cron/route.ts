@@ -9,7 +9,8 @@
  * often it is asked, and it writes only to the address already configured, and
  * only when the picture has changed.
  */
-import { hasDatabase, loadState, ownOrigin, runAlerts, storedInput } from "@/lib/alerts-server";
+import { hasDatabase, loadState, ownOrigin, runAlerts, storedInput, RunInput } from "@/lib/alerts-server";
+import type { AlertState } from "@/lib/alerts";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -23,10 +24,18 @@ export async function GET(request: Request) {
     return Response.json({ ok: false }, { status: 401 });
   }
   if (!hasDatabase()) return Response.json({ ok: false });
-  const state = await loadState();
-  if (state.lastRun && Date.now() - Date.parse(state.lastRun) < MIN_GAP_MS) return Response.json({ ok: true });
+  // A database error fails the request — a 500 in Vercel's cron log — instead
+  // of reading as "no holdings" and returning ok (storage fix 4, 2026-12-15).
+  let input: RunInput;
+  try {
+    const state: AlertState = await loadState();
+    if (state.lastRun && Date.now() - Date.parse(state.lastRun) < MIN_GAP_MS) return Response.json({ ok: true });
+    input = await storedInput();
+  } catch {
+    return Response.json({ ok: false, error: "database unreadable" }, { status: 500 });
+  }
   const r = await runAlerts({
-    origin: ownOrigin(request), cookie: null, input: await storedInput(), send: true, remember: true,
+    origin: ownOrigin(request), cookie: null, input, send: true, remember: true,
   });
   return Response.json({ ok: r.ok });
 }

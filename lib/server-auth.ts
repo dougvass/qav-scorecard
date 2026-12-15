@@ -119,6 +119,20 @@ function cookieValue(request: Request, name: string): string | null {
   return null;
 }
 
+/**
+ * When this request's sign-in ends (ISO), or null with no valid one — and for
+ * the preview sandbox, which has no cookie. The page warns a fortnight ahead:
+ * the session is a fixed 180 days and is never renewed, so without a warning
+ * sync and the history uploads simply stop one day (storage fix 1, 2026-12-15).
+ */
+export function sessionExpiresAt(request: Request): string | null {
+  if (previewSandbox()) return null;
+  const token = cookieValue(request, SESSION_COOKIE);
+  if (!token || !tokenValid(token)) return null;
+  const expiry = Number(token.slice(0, token.indexOf(".")));
+  return Number.isFinite(expiry) ? new Date(expiry * 1000).toISOString() : null;
+}
+
 /** True when the request carries a valid, unexpired session cookie. */
 export function signedIn(request: Request): boolean {
   return previewSandbox() || tokenValid(cookieValue(request, SESSION_COOKIE));

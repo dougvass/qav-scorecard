@@ -13,7 +13,7 @@
  */
 import { requireSession } from "@/lib/server-auth";
 import { channels, deliver, hasDatabase, loadState, ownOrigin, runAlerts, storedInput, RunInput } from "@/lib/alerts-server";
-import { toReading, Reading } from "@/lib/alerts";
+import { toReading, Reading, AlertState, EMPTY_STATE } from "@/lib/alerts";
 import { StoredExposure, normaliseExposure } from "@/lib/revenue-exposure";
 
 export const runtime = "nodejs";
@@ -25,12 +25,17 @@ const NO_STORE = { "Cache-Control": "no-store" };
 export async function GET(request: Request) {
   const refused = requireSession(request);
   if (refused) return refused;
+  // A database error is reported as the last problem rather than thrown: a
+  // failed request reads as "signed out" in the holdings panel.
+  let state: AlertState;
+  try { state = await loadState(); }
+  catch { state = { ...EMPTY_STATE, lastError: "The database could not be read just now." }; }
   return Response.json({
     configured: true, signedIn: true,
     channels: channels(),
     database: hasDatabase(),
     cronProtected: !!process.env.CRON_SECRET,
-    state: await loadState(),
+    state,
   }, { headers: NO_STORE });
 }
 
@@ -70,10 +75,19 @@ export async function POST(request: Request) {
   }
 
   const real = action === "run";
+  let input: RunInput;
+  try { input = bodyInput(body) ?? await storedInput(); }
+  catch {
+    // Storage fix 4: never "checked 0 holdings, all fine" on a database error.
+    return Response.json(
+      { ok: false, sent: [], errors: ["The database could not be read, so your holdings were not checked. Try again shortly."] },
+      { status: 503, headers: NO_STORE },
+    );
+  }
   const result = await runAlerts({
     origin: ownOrigin(request),
     cookie: request.headers.get("cookie"),
-    input: bodyInput(body) ?? await storedInput(),
+    input,
     send: real,
     remember: real,
   });

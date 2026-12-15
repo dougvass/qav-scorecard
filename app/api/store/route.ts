@@ -5,6 +5,8 @@
  *   GET    /api/store?keys=a,b      -> { ..., items: { key: { value, updatedAt } } }
  *   PUT    /api/store               { key, value, updatedAt } -> { stored, updatedAt }
  *   DELETE /api/store?key=a         -> { deleted }
+ *   GET    /api/store?versions=a    -> { versions: [{ updatedAt, replacedAt, chars }] }
+ *   GET    /api/store?versions=a&at=<updatedAt> -> { item: { value, updatedAt } }
  *   GET    /api/store?selftest=1    -> { ok, backend }   (no data, no sign-in)
  *
  * Doug, 2026-11-14: "I definitely want storage so I can access from anywhere"
@@ -27,6 +29,19 @@
  *
  * WHO CAN READ IT. Nobody without the passcode cookie (lib/server-auth.ts).
  * With no QAV_PASSCODE set the whole route answers `configured: false`.
+ *
+ * KEPT VERSIONS (storage fix 3, 2026-12-15). A PUT used to overwrite the row
+ * and a DELETE removed it for good, so one bad write — a phone with an empty
+ * holdings list, a slip in a review — lost the only copy. Now the copy being
+ * replaced or deleted is first kept in `qav_store_versions`: the last 20 of
+ * each of the stores that exist nowhere else (holdings, the revenue reviews,
+ * sentiment overrides, buybacks, the commodity complex, red flags, approved
+ * ASX financials), the last 5 of the big ones that took work to build (the
+ * CSV, Phase 2, the 3PTL run, the Market Index list), the last 3 of the fund
+ * distributions, and none of Stock Doctor's whole-market export or the
+ * lookup's history reads, which the bookmark fetches again in seconds.
+ * There is no restore button yet: the versions can be listed and read back
+ * through the GETs above, behind the same passcode.
  *
  * BACKEND. Postgres, the same Neon database /api/history uses, in one table
  * created on first use. A preview deployment is deliberately NOT connected to
@@ -60,6 +75,22 @@ const ALLOWED_KEYS = new Set([
   "qav_sd_distributions_v1",
 ]);
 
+/** How many replaced copies to keep, per store. Absent: none. */
+const KEEP_VERSIONS: Record<string, number> = {
+  qav_holdings_v1: 20,
+  qav_exposure_v1: 20,
+  qav_sentiment_v1: 20,
+  qav_buybacks_v1: 20,
+  qav_commodity_v1: 20,
+  qav_redflags_v1: 20,
+  qav_asx_financials_v1: 20,
+  qav_csv_v1: 5,
+  qav_phase2_v1: 5,
+  qav_trendline_v1: 5,
+  qav_market_v1: 5,
+  qav_sd_distributions_v1: 3,
+};
+
 /** Generous for the largest store (Stock Doctor's whole-market export is ~0.9MB
  *  as JSON) and well under Vercel's 4.5MB request limit. */
 const MAX_VALUE_CHARS = 3_000_000;
@@ -68,6 +99,7 @@ const NS = "main";
 const NO_STORE = { "Cache-Control": "no-store" };
 
 interface Item { value: string; updatedAt: string }
+interface VersionInfo { updatedAt: string; replacedAt: string; chars: number }
 
 // ── Backends ────────────────────────────────────────────────────────────────
 
@@ -79,6 +111,9 @@ interface Backend {
    *  timestamp now held and whether this write was the one applied. */
   put(ns: string, key: string, value: string, updatedAt: string): Promise<{ stored: boolean; updatedAt: string }>;
   del(ns: string, key: string): Promise<boolean>;
+  /** The kept copies of one store, newest first. */
+  versions(ns: string, key: string): Promise<VersionInfo[]>;
+  version(ns: string, key: string, updatedAt: string): Promise<Item | null>;
 }
 
 function connectionString(): string | undefined {
@@ -102,7 +137,42 @@ async function ensureTable() {
       updated_at TIMESTAMPTZ NOT NULL,
       PRIMARY KEY (ns, key)
     )`;
+  await db().sql`
+    CREATE TABLE IF NOT EXISTS qav_store_versions (
+      ns          TEXT        NOT NULL,
+      key         TEXT        NOT NULL,
+      value       TEXT        NOT NULL,
+      updated_at  TIMESTAMPTZ NOT NULL,
+      replaced_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (ns, key, updated_at)
+    )`;
   tableReady = true;
+}
+
+/** Keep the row about to be replaced (by a copy stamped `newer`) or deleted
+ *  (`newer` null), then trim the kept copies to the store's allowance. */
+async function keepVersion(ns: string, key: string, newer: string | null) {
+  const keep = KEEP_VERSIONS[key] ?? 0;
+  if (keep <= 0) return;
+  if (newer) {
+    await db().sql`
+      INSERT INTO qav_store_versions (ns, key, value, updated_at)
+      SELECT ns, key, value, updated_at FROM qav_store
+       WHERE ns = ${ns} AND key = ${key} AND updated_at < ${newer}
+      ON CONFLICT DO NOTHING`;
+  } else {
+    await db().sql`
+      INSERT INTO qav_store_versions (ns, key, value, updated_at)
+      SELECT ns, key, value, updated_at FROM qav_store WHERE ns = ${ns} AND key = ${key}
+      ON CONFLICT DO NOTHING`;
+  }
+  await db().sql`
+    DELETE FROM qav_store_versions
+     WHERE ns = ${ns} AND key = ${key}
+       AND updated_at NOT IN (
+         SELECT updated_at FROM qav_store_versions
+          WHERE ns = ${ns} AND key = ${key}
+          ORDER BY updated_at DESC LIMIT ${keep})`;
 }
 
 /** Whatever the driver hands back (Date or string) -> ISO string. */
@@ -132,6 +202,9 @@ const postgres: Backend = {
   },
   async put(ns, key, value, updatedAt) {
     await ensureTable();
+    // Before the overwrite, and only a copy OLDER than this write: if a newer
+    // copy is already there the upsert below refuses it and nothing is kept.
+    await keepVersion(ns, key, updatedAt);
     const res = await db().sql`
       INSERT INTO qav_store (ns, key, value, updated_at)
       VALUES (${ns}, ${key}, ${value}, ${updatedAt})
@@ -146,12 +219,37 @@ const postgres: Backend = {
   },
   async del(ns, key) {
     await ensureTable();
+    await keepVersion(ns, key, null);
     const res = await db().sql`DELETE FROM qav_store WHERE ns = ${ns} AND key = ${key}`;
     return (res.rowCount ?? 0) > 0;
+  },
+  async versions(ns, key) {
+    await ensureTable();
+    const res = await db().sql`
+      SELECT updated_at, replaced_at, length(value) AS chars FROM qav_store_versions
+       WHERE ns = ${ns} AND key = ${key} ORDER BY updated_at DESC`;
+    return res.rows.map((r) => ({ updatedAt: iso(r.updated_at), replacedAt: iso(r.replaced_at), chars: Number(r.chars) }));
+  },
+  async version(ns, key, updatedAt) {
+    await ensureTable();
+    const res = await db().sql`
+      SELECT value, updated_at FROM qav_store_versions
+       WHERE ns = ${ns} AND key = ${key} AND updated_at = ${updatedAt}`;
+    return res.rows.length ? { value: String(res.rows[0].value), updatedAt: iso(res.rows[0].updated_at) } : null;
   },
 };
 
 const memoryRows = new Map<string, Item>();
+const memoryVersions = new Map<string, (Item & { replacedAt: string })[]>();
+function memoryKeep(ns: string, key: string, newer: string | null) {
+  const keep = KEEP_VERSIONS[key] ?? 0;
+  const cur = memoryRows.get(`${ns}|${key}`);
+  if (keep <= 0 || !cur || (newer && cur.updatedAt >= newer)) return;
+  const list = (memoryVersions.get(`${ns}|${key}`) ?? []).filter((v) => v.updatedAt !== cur.updatedAt);
+  list.push({ ...cur, replacedAt: new Date().toISOString() });
+  list.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+  memoryVersions.set(`${ns}|${key}`, list.slice(0, keep));
+}
 const memory: Backend = {
   name: "memory",
   async meta(ns) {
@@ -170,11 +268,21 @@ const memory: Backend = {
   async put(ns, key, value, updatedAt) {
     const cur = memoryRows.get(`${ns}|${key}`);
     if (cur && cur.updatedAt >= updatedAt) return { stored: false, updatedAt: cur.updatedAt };
+    memoryKeep(ns, key, updatedAt);
     memoryRows.set(`${ns}|${key}`, { value, updatedAt });
     return { stored: true, updatedAt };
   },
   async del(ns, key) {
+    memoryKeep(ns, key, null);
     return memoryRows.delete(`${ns}|${key}`);
+  },
+  async versions(ns, key) {
+    return (memoryVersions.get(`${ns}|${key}`) ?? [])
+      .map((v) => ({ updatedAt: v.updatedAt, replacedAt: v.replacedAt, chars: v.value.length }));
+  },
+  async version(ns, key, updatedAt) {
+    const v = (memoryVersions.get(`${ns}|${key}`) ?? []).find((x) => x.updatedAt === updatedAt);
+    return v ? { value: v.value, updatedAt: v.updatedAt } : null;
   },
 };
 
@@ -200,6 +308,12 @@ function fail(e: unknown, status = 500) {
  * here so the Postgres path can be proven on production before a passcode
  * exists to sign in with.
  */
+/** The self-test's kept copies are its own; it leaves nothing behind. */
+async function clearSelftestVersions(b: Backend, ns: string) {
+  if (b === postgres) await db().sql`DELETE FROM qav_store_versions WHERE ns = ${ns}`;
+  else for (const k of Array.from(memoryVersions.keys())) if (k.startsWith(`${ns}|`)) memoryVersions.delete(k);
+}
+
 async function selfTest(b: Backend) {
   const ns = "selftest";
   const key = "qav_csv_v1";
@@ -207,13 +321,19 @@ async function selfTest(b: Backend) {
   const t2 = new Date().toISOString();
   const steps: Record<string, boolean> = {};
   await b.del(ns, key);
+  await clearSelftestVersions(b, ns);
   steps.write = (await b.put(ns, key, "first", t2)).stored === true;
   steps.readBack = (await b.get(ns, [key]))[key]?.value === "first";
   steps.olderWriteRefused = (await b.put(ns, key, "older", t1)).stored === false;
   steps.stillFirst = (await b.get(ns, [key]))[key]?.value === "first";
   steps.metaListsIt = typeof (await b.meta(ns))[key] === "string";
+  const t3 = new Date(Date.now() + 1000).toISOString();
+  steps.newerWrite = (await b.put(ns, key, "second", t3)).stored === true;
+  steps.replacedCopyKept = (await b.version(ns, key, t2))?.value === "first";
   steps.deleted = (await b.del(ns, key)) === true;
   steps.goneAfterDelete = (await b.get(ns, [key]))[key] === undefined;
+  steps.deletedCopyKept = (await b.versions(ns, key)).some((v) => v.updatedAt === t3);
+  await clearSelftestVersions(b, ns);
   return { ok: Object.values(steps).every(Boolean), backend: b.name, steps };
 }
 
@@ -236,6 +356,17 @@ export async function GET(request: Request) {
   try {
     if (sp.get("meta")) {
       return Response.json({ configured: true, signedIn: true, meta: await b.meta(NS) }, { headers: NO_STORE });
+    }
+    const vkey = sp.get("versions");
+    if (vkey !== null) {
+      if (!ALLOWED_KEYS.has(vkey)) return fail(new Error("unknown key"), 400);
+      const at = sp.get("at");
+      if (at) {
+        const when = new Date(at);
+        if (isNaN(when.getTime())) return fail(new Error("at must be an ISO timestamp"), 400);
+        return Response.json({ configured: true, item: await b.version(NS, vkey, when.toISOString()) }, { headers: NO_STORE });
+      }
+      return Response.json({ configured: true, versions: await b.versions(NS, vkey) }, { headers: NO_STORE });
     }
     const keys = (sp.get("keys") ?? "").split(",").map((k) => k.trim()).filter((k) => ALLOWED_KEYS.has(k));
     if (!keys.length) return Response.json({ error: "meta=1 or keys=… required" }, { status: 400, headers: NO_STORE });

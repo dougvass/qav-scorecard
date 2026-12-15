@@ -55,13 +55,21 @@ function db(): VercelPool {
   return pool;
 }
 
+/**
+ * One stored value, or null when there is none. Only a MISSING TABLE reads as
+ * "nothing stored" (it does not exist until something is). Any other database
+ * error is thrown: it used to read as "no holdings" too, so an outage made the
+ * weekday run report ok having checked nothing (storage fix 4, 2026-12-15).
+ * Thrown, it fails the cron request, which is what Vercel's cron log shows.
+ */
 async function kvGet(ns: string, key: string): Promise<string | null> {
   if (!hasDatabase()) return null;
   try {
     const res = await db().sql`SELECT value FROM qav_store WHERE ns = ${ns} AND key = ${key}`;
     return res.rows.length ? String(res.rows[0].value) : null;
-  } catch {
-    return null;          // the table does not exist until something is stored
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code === "42P01") return null;   // undefined_table
+    throw e;
   }
 }
 

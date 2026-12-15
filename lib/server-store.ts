@@ -124,6 +124,9 @@ export interface AccountStatus {
   /** A passcode is set on the server, so there is somewhere to sign in to. */
   configured: boolean;
   signedIn: boolean;
+  /** When this device's sign-in ends (ISO). It is a fixed 180 days and is
+   *  never renewed, so the page warns a fortnight ahead. */
+  expiresAt?: string | null;
 }
 
 export interface SyncStatus {
@@ -133,9 +136,13 @@ export interface SyncStatus {
   /** ISO time of the last sync that completed. */
   lastSyncAt: string | null;
   error: string | null;
+  /** QAV history days whose upload failed this visit and has not since gone
+   *  through. They are still in this browser, and the next visit re-sends
+   *  whatever the server lacks. */
+  historyFailures: number;
 }
 
-let status: SyncStatus = { enabled: false, busy: false, lastSyncAt: null, error: null };
+let status: SyncStatus = { enabled: false, busy: false, lastSyncAt: null, error: null, historyFailures: 0 };
 const listeners = new Set<(s: SyncStatus) => void>();
 
 function setStatus(patch: Partial<SyncStatus>) {
@@ -257,7 +264,12 @@ export async function pushKey(key: string): Promise<boolean> {
       body: JSON.stringify({ key, value: raw, updatedAt }),
     });
     if (res.status === 401) { setStatus({ enabled: false, error: "Signed out — sign in again to sync." }); return false; }
-    if (!res.ok) { setStatus({ error: `Could not save to the server (${res.status}).` }); return false; }
+    if (!res.ok) {
+      failing.add(key);
+      setStatus({ error: failingError() });
+      scheduleRetry();
+      return false;
+    }
     const json = await res.json() as { configured?: boolean };
     if (json.configured === false) { setStatus({ enabled: false }); return false; }
     // Record the stamp that was actually sent, so an unstamped legacy copy is
@@ -265,12 +277,70 @@ export async function pushKey(key: string): Promise<boolean> {
     if (!meta[key]) { const m = readMeta(); m[key] = updatedAt; writeMeta(m); }
     // The server now holds this version, so it may give way for space later.
     if (YIELDS_SPACE.includes(key)) { const m = readMeta(); m[ON_SERVER + key] = updatedAt; writeMeta(m); }
-    setStatus({ error: null, lastSyncAt: new Date().toISOString() });
+    // The server answered, so only another store's failure is still news.
+    failing.delete(key);
+    setStatus({ error: failingError(), lastSyncAt: new Date().toISOString() });
     return true;
   } catch {
+    failing.add(key);
     setStatus({ error: "Offline — changes are kept on this device and will sync later." });
+    scheduleRetry();
     return false;
   }
+}
+
+/** Stores whose last push or pull failed. Rebuilt by every full sync. */
+const failing = new Set<string>();
+function failingError(): string | null {
+  return failing.size
+    ? `${Array.from(failing).map(label).join(", ")} did not sync — kept on this device, retrying.`
+    : null;
+}
+
+/** A store's name for the badge. */
+const LABELS: Record<string, string> = {
+  qav_csv_v1: "The Stock Doctor CSV",
+  qav_phase2_v1: "Phase 2",
+  qav_trendline_v1: "The 3PTL run",
+  qav_holdings_v1: "Holdings",
+  qav_sentiment_v1: "Sentiment overrides",
+  qav_buybacks_v1: "Buybacks",
+  qav_commodity_v1: "The commodity readings",
+  qav_redflags_v1: "Red flags",
+  qav_asx_financials_v1: "ASX-report scores",
+  qav_exposure_v1: "Revenue reviews",
+  qav_market_v1: "The Market Index list",
+  qav_sdmarket_v1: "The whole-market export",
+  qav_lookup_history_v1: "Lookup history",
+  qav_sd_distributions_v1: "Fund distributions",
+};
+function label(key: string): string { return LABELS[key] ?? key; }
+
+/**
+ * After a failed push, sync again in two minutes, doubling to half an hour
+ * while it keeps failing (storage fix 2, 2026-12-15). Before this a failed
+ * push waited for the next visit or tab switch, and the badge read "Synced"
+ * anyway because the end of the sync cleared the error.
+ */
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryDelay = 120_000;
+function scheduleRetry() {
+  if (retryTimer || typeof window === "undefined") return;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    retryDelay = Math.min(retryDelay * 2, 30 * 60_000);
+    void syncNow();
+  }, retryDelay);
+}
+
+/** The scorecard reports each QAV history upload here, by day, so the badge
+ *  counts the days that failed instead of the failure being silent. A day that
+ *  later goes through (today's scores are re-sent on every re-score) drops off. */
+const historyFailedDays = new Set<string>();
+export function noteHistoryUpload(day: string, ok: boolean): void {
+  const had = historyFailedDays.has(day);
+  if (ok) historyFailedDays.delete(day); else historyFailedDays.add(day);
+  if (had !== !ok) setStatus({ historyFailures: historyFailedDays.size });
 }
 
 // ── Account ──────────────────────────────────────────────────────────────────
@@ -281,7 +351,10 @@ export async function authStatus(): Promise<AccountStatus> {
     const res = await fetch("/api/auth", { cache: "no-store" });
     if (!res.ok) throw new Error(String(res.status));
     const j = await res.json() as Partial<AccountStatus>;
-    const st = { configured: !!j.configured, signedIn: !!j.signedIn };
+    const st: AccountStatus = {
+      configured: !!j.configured, signedIn: !!j.signedIn,
+      expiresAt: typeof j.expiresAt === "string" ? j.expiresAt : null,
+    };
     setStatus({ enabled: st.configured && st.signedIn });
     return st;
   } catch {
@@ -308,6 +381,8 @@ export async function signIn(passcode: string): Promise<string | null> {
 
 export async function signOut(): Promise<void> {
   try { await fetch("/api/auth", { method: "DELETE" }); } catch { /* the cookie expires on its own */ }
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  failing.clear();
   setStatus({ enabled: false, lastSyncAt: null, error: null });
 }
 
@@ -341,6 +416,7 @@ async function doSync(): Promise<{ ok: boolean; pulled: string[]; pushed: string
     if (head.configured === false) { setStatus({ enabled: false, busy: false }); return nothing; }
     const server = head.meta ?? {};
 
+    failing.clear();   // this round looks at every store afresh
     const meta = readMeta();
     const pull: string[] = [];
     const push: string[] = [];
@@ -352,15 +428,25 @@ async function doSync(): Promise<{ ok: boolean; pulled: string[]; pushed: string
       else if (mine && (!theirs || mine > theirs)) push.push(key);
     }
 
+    // One store per request (storage fix 5, 2026-12-15). Asking for them all
+    // at once put every store in one response, and a device pulling for the
+    // first time — fourteen stores, the CSV and the whole-market export among
+    // them — would pass Vercel's 4.5 MB response limit and get nothing at all.
+    // One at a time, each is under the 3M-character cap on a single store,
+    // and one that fails no longer costs the rest.
     const pulled: string[] = [];
-    if (pull.length) {
-      const got = await fetch(`/api/store?keys=${pull.join(",")}`, { cache: "no-store" });
-      if (!got.ok) throw new Error(`server ${got.status}`);
-      const body = await got.json() as { items?: Record<string, { value: string; updatedAt: string }> };
-      const fresh = readMeta();
-      for (const key of pull) {
-        const item = body.items?.[key];
-        if (!item) continue;
+    for (const key of pull) {
+      let item: { value: string; updatedAt: string } | undefined;
+      try {
+        const got = await fetch(`/api/store?keys=${encodeURIComponent(key)}`, { cache: "no-store" });
+        if (got.status === 401) { setStatus({ enabled: false, busy: false, error: "Signed out — sign in again to sync." }); return nothing; }
+        if (!got.ok) { failing.add(key); continue; }
+        const body = await got.json() as { items?: Record<string, { value: string; updatedAt: string }> };
+        item = body.items?.[key];
+      } catch { failing.add(key); continue; }
+      if (!item) continue;
+      {
+        const fresh = readMeta();
         if (storeLocally(key, item.value, fresh)) {
           fresh[key] = normalise(item.updatedAt) ?? new Date().toISOString();
           delete fresh[DECLINED + key];
@@ -374,21 +460,32 @@ async function doSync(): Promise<{ ok: boolean; pulled: string[]; pushed: string
         }
         // Anything else that does not fit: keep what is here and leave the
         // server copy alone, as before.
+        writeMeta(fresh);
       }
-      writeMeta(fresh);
     }
 
-    // One at a time. Eight small requests at most, and it keeps the order of
-    // writes on the server the order they were made here.
+    // One at a time: it keeps the order of writes on the server the order
+    // they were made here.
     const pushed: string[] = [];
     for (const key of push) {
       if (await pushKey(key)) pushed.push(key);
     }
+    // A push that found the session gone has already said so; leave that.
+    if (!status.enabled) { setStatus({ busy: false }); return { ok: false, pulled, pushed }; }
 
+    // The badge says what did not go through. It used to say "Synced" here
+    // whatever had failed, because this line cleared the error unconditionally.
+    if (failing.size) {
+      setStatus({ busy: false, error: failingError() });
+      scheduleRetry();
+      return { ok: false, pulled, pushed };
+    }
+    retryDelay = 120_000;
     setStatus({ busy: false, error: null, lastSyncAt: new Date().toISOString() });
     return { ok: true, pulled, pushed };
   } catch {
     setStatus({ busy: false, error: "Could not reach the server — working from this device's copy." });
+    scheduleRetry();
     return nothing;
   }
 }
