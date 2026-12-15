@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
+import { createPortal } from "react-dom";
+import { Info } from "lucide-react";
 import { ETFS, type EtfMeta } from "@/lib/etfs";
 import { LICS } from "@/lib/lics";
 import { loadMarket } from "@/lib/market-storage";
@@ -51,7 +53,25 @@ import { DEFAULT_BORROWING_RATE } from "@/lib/qav-scoring";
  * between the lines, Josephine is above both lines but below last month's
  * close — the uptick dip. They stay separate so the filter can tell them apart.
  */
-type Sentiment = "Buy" | "Watch" | "Josephine" | "Sell";
+type Sentiment = "Bullish" | "Watch" | "Josephine" | "Bearish";
+
+/**
+ * The v3 engine (app/api/etf-trendline) answers Buy / Watch / Josephine / Sell.
+ * This page showed those words until 2026-12-15, when Doug asked for the
+ * scorecard's: "match the naming of sentiment on the ETF page to the QAV, ie
+ * Buy = Bullish". So Buy becomes Bullish and Sell becomes Bearish where the
+ * engine's answer comes in (and in a run restored from this browser), and the
+ * page uses the scorecard's names throughout. The engine and its route keep
+ * their own words — the trendline tools and Doug's rulings are written in them.
+ */
+type EngineSentiment = "Buy" | "Watch" | "Josephine" | "Sell";
+
+function toQavSentiment(s: unknown): Sentiment | null {
+  if (s === "Buy" || s === "Bullish") return "Bullish";
+  if (s === "Sell" || s === "Bearish") return "Bearish";
+  if (s === "Watch" || s === "Josephine") return s;
+  return null;
+}
 
 // Trailing TOTAL return (%) over each horizon — distributions reinvested (Yahoo
 // dividend-adjusted closes), the basis Market Index quotes. null when the ETF's
@@ -76,12 +96,12 @@ interface Risk {
 const EMPTY_RISK: Risk = { posFrac: null, maxDD: null };
 
 interface TrendResult {
-  sentiment?: Sentiment;
+  sentiment?: EngineSentiment;
   // Which series the 3PTL read. "totalReturn" is the shipped basis; "price" is
   // the fallback for a fund whose adjusted series couldn't be lined up.
   basis?: "totalReturn" | "price";
   // The raw-price reading, present ONLY when it differs from `sentiment`.
-  priceSentiment?: Sentiment | null;
+  priceSentiment?: EngineSentiment | null;
   price?: number | null;
   yieldPct?: number | null;
   perf?: Perf | null;
@@ -149,7 +169,7 @@ interface RankedEtf {
 // checks are assessable, exactly as the stock side divides by its own `Count`
 // rather than by 21 — over a checklist that suits a fund. Seven checks (and an eighth since 2026-12-15 — see THE EIGHTH CHECK below):
 //
-//   1. the 3PTL reads Buy                            41.0% of the universe pass
+//   1. the 3PTL reads Bullish                            41.0% of the universe pass
 //   2. a sell line is drawable at all                90.9%
 //   3. MER at or below the universe median            50.4%
 //   4. 1y total return beats the benchmark            28.6%
@@ -163,7 +183,7 @@ interface RankedEtf {
 // the answer you'd hope for); 8 score 0.00 (BEAR, FHCO, FIIN, GGAB, GGFD, IMPQ,
 // LEND, URAN); the mode is 3 of 7 at 79 funds, with 68 at 4 of 7. Check 2 is
 // weak on its own at 90.9% and largely tracks check 1, but it is the one that
-// separates "Sell because it is falling" from "Sell because nothing can be
+// separates "Bearish because it is falling" from "Bearish because nothing can be
 // drawn", which is a different problem with a fund.
 //
 // Doug chose this list on 2026-11-07, explicitly WITHOUT an eighth check for
@@ -268,8 +288,8 @@ function qualityChecks(f: QualityInput, bench: QualityInput | null): CheckResult
 
   return [
     {
-      label: "3PTL reads Buy",
-      pass: f.sentiment === null ? null : f.sentiment === "Buy",
+      label: "3PTL reads Bullish",
+      pass: f.sentiment === null ? null : f.sentiment === "Bullish",
       detail: f.sentiment ?? "no reading",
     },
     {
@@ -356,26 +376,26 @@ function qualityScore(checks: CheckResult[]): number | null {
 //
 // ETFs have none of the company fundamentals the stock QAV score is built from,
 // so the "QAV" rank for ETFs combines the three things that DO apply:
-//   1. 3PTL trend  — the sentiment: Buy (+2) / Watch (0) / Josephine (0) / Sell (−1)
+//   1. 3PTL trend  — the sentiment: Bullish (+2) / Watch (0) / Josephine (0) / Bearish (−1)
 //      read off the TOTAL-RETURN series (distributions reinvested), not the raw
 //      price: a fund that pays its return out has no rising price support to
-//      draw, so on price alone half the universe read Sell and sank below every
+//      draw, so on price alone half the universe read Bearish and sank below every
 //      fund that happened to retain. See the BASIS note in app/api/trendline.
 //   2. Distribution yield (higher is better)
 //   3. Management fee / MER (lower is better)
 //
-// Sentiment is the dominant tier (×100 keeps Buy strictly above the two
-// zero-scoring states, which sit strictly above Sell), and within a tier ETFs
+// Sentiment is the dominant tier (×100 keeps Bullish strictly above the two
+// zero-scoring states, which sit strictly above Bearish), and within a tier ETFs
 // are ordered by NET yield (distribution yield minus fee) — the income you
 // actually keep. Watch and Josephine deliberately share a tier, as they do in
 // the scorecard: neither is a buy, and a fund is ranked on its income once the
 // trend has stopped arguing for it.
 
 const SENTIMENT_POINTS: Record<Sentiment, number> = {
-  Buy: 2,
+  Bullish: 2,
   Watch: 0,
   Josephine: 0,
-  Sell: -1,
+  Bearish: -1,
 };
 
 function compositeScore(sentiment: Sentiment | null, netYield: number | null): number | null {
@@ -413,8 +433,8 @@ async function fetchBatch(codes: string[]): Promise<Record<string, TrendResult>>
 // ── UI helpers ────────────────────────────────────────────────────────────────
 
 function sentimentBadge(s: Sentiment | null): string {
-  if (s === "Buy") return "bg-emerald-100 text-emerald-800";
-  if (s === "Sell") return "bg-red-100 text-red-700";
+  if (s === "Bullish") return "bg-emerald-100 text-emerald-800";
+  if (s === "Bearish") return "bg-red-100 text-red-700";
   // Both score 0, so they share the amber family but not the same swatch —
   // Watch (between the lines) reads cooler than Josephine (the uptick dip).
   if (s === "Watch") return "bg-sky-100 text-sky-800";
@@ -902,6 +922,9 @@ export default function Page() {
         // an older row renders as "no reading" instead of throwing on access.
         setRows(parsed.rows.map((r) => ({
           ...r,
+          // A run stored before 15 Dec 2026 carries the engine's Buy / Sell.
+          sentiment: toQavSentiment(r.sentiment),
+          priceSentiment: toQavSentiment(r.priceSentiment),
           perf: r.perf ?? EMPTY_PERF,
           risk: r.risk ?? EMPTY_RISK,
           close12: r.close12 ?? null,
@@ -953,7 +976,7 @@ export default function Page() {
     const base = universe.map((e) => {
       const r = collected[e.code] ?? {};
       const meta = merByCode.get(e.code)!;
-      const sentiment = (r.sentiment as Sentiment) ?? null;
+      const sentiment = toQavSentiment(r.sentiment);
       const yieldPct = r.yieldPct ?? null;
       const mer = meta.mer;
       const netYield =
@@ -964,7 +987,7 @@ export default function Page() {
         mer,
         sentiment: r.error ? null : sentiment,
         basis: r.basis ?? "totalReturn",
-        priceSentiment: r.error ? null : (r.priceSentiment ?? null),
+        priceSentiment: r.error ? null : toQavSentiment(r.priceSentiment),
         price: r.price ?? null,
         yieldPct,
         netYield,
@@ -1068,7 +1091,7 @@ export default function Page() {
   }, [shown, sentimentFilter, search, minAdt, sortLevels, rankByCode, qavListOnly, fundScores, kindFilter]);
 
   const counts = useMemo(() => {
-    const c = { Buy: 0, Watch: 0, Josephine: 0, Sell: 0, errored: 0 };
+    const c = { Bullish: 0, Watch: 0, Josephine: 0, Bearish: 0, errored: 0 };
     for (const r of shown) {
       if (r.error) c.errored++;
       else if (r.sentiment) c[r.sentiment]++;
@@ -1113,12 +1136,13 @@ export default function Page() {
         </p>
         <p className="mt-1 text-xs text-gray-500">
           <span className="font-semibold">Quality</span> is a separate pass rate over eight checks
-          — 3PTL Buy, a drawable sell line, MER at or below the universe median, 1y and long-run
+          — 3PTL Bullish, a drawable sell line, MER at or below the universe median, 1y and long-run
           total return beating {BENCHMARK}, {Math.round(CONSISTENCY_BAR * 100)}% of rolling 12-month
           windows positive, a shallower 5-year drawdown than {BENCHMARK}, and a 3-year average yield
           above the {DEFAULT_BORROWING_RATE}% borrowing cost that the fund&rsquo;s 3-year total return
-          covered (so it was not paid out of capital). Hover a score to see each check. It
-          is <em>not</em> part of the rank.
+          covered (so it was not paid out of capital). It is <em>not</em> part of the rank.
+          Hover or tap <Info className="inline h-3.5 w-3.5 align-text-bottom text-indigo-400" /> beside
+          a code for that fund&rsquo;s breakdown, or beside a column heading for what the column means.
         </p>
         {/* Funds beyond the bundled universe, by where they came from: the two
             sources differ in what they bring — the Market Index list has a fee,
@@ -1213,7 +1237,7 @@ export default function Page() {
         <>
           <div className="mb-4 flex flex-wrap items-center gap-2 text-xs">
             <span className="rounded-full bg-emerald-100 px-2 py-1 font-semibold text-emerald-800">
-              Buy {counts.Buy}
+              Bullish {counts.Bullish}
             </span>
             <span className="rounded-full bg-sky-100 px-2 py-1 font-semibold text-sky-800">
               Watch {counts.Watch}
@@ -1222,7 +1246,7 @@ export default function Page() {
               Josephine {counts.Josephine}
             </span>
             <span className="rounded-full bg-red-100 px-2 py-1 font-semibold text-red-700">
-              Sell {counts.Sell}
+              Bearish {counts.Bearish}
             </span>
             {counts.errored > 0 && (
               <span className="rounded-full bg-gray-100 px-2 py-1 font-semibold text-gray-500">
@@ -1245,10 +1269,10 @@ export default function Page() {
               className="rounded-md border border-gray-300 px-3 py-1.5 text-sm"
             >
               <option value="All">All sentiments</option>
-              <option value="Buy">Buy only</option>
+              <option value="Bullish">Bullish only</option>
               <option value="Watch">Watch only</option>
               <option value="Josephine">Josephine only</option>
-              <option value="Sell">Sell only</option>
+              <option value="Bearish">Bearish only</option>
               <option value="NoData">No data only</option>
             </select>
             <select
@@ -1305,20 +1329,22 @@ export default function Page() {
             <table className="min-w-full divide-y divide-gray-200 text-sm">
               <thead className="bg-gray-50">
                 <tr>
-                  <Th onClick={() => toggleSort("rank")} mark={sortMark("rank")}>Rank</Th>
-                  <Th onClick={() => toggleSort("code")} mark={sortMark("code")} frozen>Code</Th>
+                  <Th onClick={() => toggleSort("rank")} mark={sortMark("rank")} help={COLUMN_HELP.rank}>Rank</Th>
+                  <Th onClick={() => toggleSort("code")} mark={sortMark("code")} frozen help={COLUMN_HELP.code}>Code</Th>
                   <th className="sticky top-0 z-10 bg-gray-50 px-3 py-2 text-left font-semibold text-gray-700">Name</th>
-                  <th className="sticky top-0 z-10 bg-gray-50 px-3 py-2 text-left font-semibold text-gray-700">3PTL</th>
-                  <Th onClick={() => toggleSort("qual")} mark={sortMark("qual")} right>Quality</Th>
-                  <Th onClick={() => toggleSort("price")} mark={sortMark("price")} right>Price</Th>
-                  <Th onClick={() => toggleSort("yield")} mark={sortMark("yield")} right>Yield %</Th>
-                  <Th onClick={() => toggleSort("mer")} mark={sortMark("mer")} right>MER %</Th>
-                  <Th onClick={() => toggleSort("net")} mark={sortMark("net")} right>Net %</Th>
-                  <Th onClick={() => toggleSort("r6m")} mark={sortMark("r6m")} right>6M %</Th>
-                  <Th onClick={() => toggleSort("r1y")} mark={sortMark("r1y")} right>1Y %</Th>
-                  <Th onClick={() => toggleSort("r3y")} mark={sortMark("r3y")} right>3Y %</Th>
-                  <Th onClick={() => toggleSort("r5y")} mark={sortMark("r5y")} right>5Y %</Th>
-                  <Th onClick={() => toggleSort("liq")} mark={sortMark("liq")} right>3M $/day</Th>
+                  <th className="sticky top-0 z-10 whitespace-nowrap bg-gray-50 px-3 py-2 text-left font-semibold text-gray-700">
+                    3PTL<InfoPopover label="About the 3PTL column" width={340}>{COLUMN_HELP.sentiment}</InfoPopover>
+                  </th>
+                  <Th onClick={() => toggleSort("qual")} mark={sortMark("qual")} right help={COLUMN_HELP.quality}>Quality</Th>
+                  <Th onClick={() => toggleSort("price")} mark={sortMark("price")} right help={COLUMN_HELP.price}>Price</Th>
+                  <Th onClick={() => toggleSort("yield")} mark={sortMark("yield")} right help={COLUMN_HELP.yield}>Yield %</Th>
+                  <Th onClick={() => toggleSort("mer")} mark={sortMark("mer")} right help={COLUMN_HELP.mer}>MER %</Th>
+                  <Th onClick={() => toggleSort("net")} mark={sortMark("net")} right help={COLUMN_HELP.net}>Net %</Th>
+                  <Th onClick={() => toggleSort("r6m")} mark={sortMark("r6m")} right help={COLUMN_HELP.returns}>6M %</Th>
+                  <Th onClick={() => toggleSort("r1y")} mark={sortMark("r1y")} right help={COLUMN_HELP.returns}>1Y %</Th>
+                  <Th onClick={() => toggleSort("r3y")} mark={sortMark("r3y")} right help={COLUMN_HELP.returns}>3Y %</Th>
+                  <Th onClick={() => toggleSort("r5y")} mark={sortMark("r5y")} right help={COLUMN_HELP.returns}>5Y %</Th>
+                  <Th onClick={() => toggleSort("liq")} mark={sortMark("liq")} right help={COLUMN_HELP.liq}>3M $/day</Th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
@@ -1328,7 +1354,7 @@ export default function Page() {
                     {/* Code stays put while the table scrolls sideways (Doug,
                         2026-12-12): opaque, following the row's hover colour,
                         and under the header row (z-10) when scrolled down. */}
-                    <td className="sticky left-0 z-[5] bg-white px-3 py-2 font-semibold shadow-[inset_-1px_0_0_#e5e7eb] group-hover:bg-gray-50">
+                    <td className="sticky left-0 z-[5] whitespace-nowrap bg-white px-3 py-2 font-semibold shadow-[inset_-1px_0_0_#e5e7eb] group-hover:bg-gray-50">
                       <a
                         href={yahooUrl(r.code)}
                         target="_blank"
@@ -1338,6 +1364,9 @@ export default function Page() {
                       >
                         {r.code}
                       </a>
+                      <InfoPopover label={`${r.code} score breakdown`} width={420}>
+                        <EtfBreakdown r={r} rank={rankByCode.get(r.code)} ranked={rankByCode.size} />
+                      </InfoPopover>
                     </td>
                     <td className="max-w-md truncate px-3 py-2 text-gray-600">
                       {r.name}
@@ -1457,7 +1486,7 @@ export default function Page() {
 }
 
 function Th({
-  children, onClick, mark, right, frozen,
+  children, onClick, mark, right, frozen, help,
 }: {
   children: ReactNode;
   onClick: () => void;
@@ -1468,6 +1497,8 @@ function Th({
   /** Also held at the left edge: the corner cell, above both the header row
    *  and the frozen column. */
   frozen?: boolean;
+  /** What the column is and is for, behind an ⓘ beside the heading. */
+  help?: ReactNode;
 }) {
   return (
     <th
@@ -1480,6 +1511,326 @@ function Th({
       {mark && mark.level > 0 && (
         <sup className="ml-0.5 rounded bg-indigo-100 px-1 text-[10px] font-bold text-indigo-700">{mark.level}</sup>
       )}
+      {help && <InfoPopover label={`About the ${typeof children === "string" ? children : ""} column`} width={340}>{help}</InfoPopover>}
     </th>
   );
 }
+
+// ── Info popups ───────────────────────────────────────────────────────────────
+//
+// Doug, 2026-12-15: "give me a little info logo that shows the score breakdown
+// as well as a pop up hover that explains each score and purpose". An ⓘ beside
+// each fund's code opens that fund's breakdown; an ⓘ on each column heading
+// says what the column is and what it is for.
+//
+// Hover opens it, moving off closes it; a click (a tap on the phone) pins it
+// open until a click elsewhere, Escape, or a second click. It is drawn on
+// document.body at a fixed position, not inside the table: the table scrolls
+// in its own box and would clip anything that hung over its edge.
+
+function InfoPopover({
+  label, children, width = 400,
+}: {
+  /** What the button is, for screen readers ("MAET score breakdown"). */
+  label: string;
+  children: ReactNode;
+  width?: number;
+}) {
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const [mode, setMode] = useState<null | "hover" | "pinned">(null);
+  const [pos, setPos] = useState<{ left: number; top: number; up: boolean; w: number } | null>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const place = useCallback(() => {
+    const r = btnRef.current?.getBoundingClientRect();
+    if (!r) return;
+    const w = Math.min(width, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(r.left - 8, window.innerWidth - 8 - w));
+    const below = window.innerHeight - r.bottom;
+    // Upward when there is more room above and not enough below.
+    const up = below < 320 && r.top > below;
+    setPos({ left, top: up ? r.top - 6 : r.bottom + 6, up, w });
+  }, [width]);
+
+  const cancelClose = () => {
+    if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null; }
+  };
+  const openHover = () => {
+    cancelClose();
+    place();
+    setMode((m) => m ?? "hover");
+  };
+  // A short grace period, so the pointer can cross from the ⓘ to the popup.
+  const leave = () => {
+    cancelClose();
+    closeTimer.current = setTimeout(() => setMode((m) => (m === "hover" ? null : m)), 150);
+  };
+
+  useEffect(() => {
+    if (!mode) return;
+    const inside = (t: EventTarget | null) =>
+      t instanceof Node && (!!btnRef.current?.contains(t) || !!popRef.current?.contains(t));
+    const onScroll = (e: Event) => {
+      if (inside(e.target)) return;          // scrolling the popup itself
+      if (mode === "pinned") place(); else setMode(null);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMode(null); };
+    const onDown = (e: Event) => { if (!inside(e.target)) setMode(null); };
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", place);
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("touchstart", onDown);
+    return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", place);
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("touchstart", onDown);
+    };
+  }, [mode, place]);
+  useEffect(() => () => { if (closeTimer.current) clearTimeout(closeTimer.current); }, []);
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        aria-label={label}
+        aria-expanded={!!mode}
+        // An empty title keeps the row's or heading's own tooltip from
+        // appearing on top of the popup.
+        title=""
+        onMouseEnter={openHover}
+        onMouseLeave={leave}
+        onFocus={openHover}
+        onBlur={leave}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();              // a heading's click sorts the table
+          cancelClose();
+          place();
+          setMode((m) => (m === "pinned" ? null : "pinned"));
+        }}
+        className="ml-1 inline-flex items-center rounded p-0.5 align-middle text-indigo-400 hover:bg-indigo-50 hover:text-indigo-600"
+      >
+        <Info className="h-3.5 w-3.5" />
+      </button>
+      {mode && pos && typeof document !== "undefined" && createPortal(
+        <div
+          ref={popRef}
+          role="dialog"
+          aria-label={label}
+          onMouseEnter={cancelClose}
+          onMouseLeave={leave}
+          style={{
+            position: "fixed", left: pos.left, top: pos.top, width: pos.w, zIndex: 60,
+            transform: pos.up ? "translateY(-100%)" : undefined,
+          }}
+          className="max-h-[70vh] overflow-auto rounded-lg border border-gray-200 bg-white p-3 text-left text-xs font-normal leading-relaxed text-gray-700 shadow-xl"
+        >
+          {children}
+        </div>,
+        document.body,
+      )}
+    </>
+  );
+}
+
+/** A "what it is for" line: smaller and quieter than the figures. */
+function Why({ children }: { children: ReactNode }) {
+  return <p className="mt-0.5 text-[11px] text-gray-500">{children}</p>;
+}
+
+function BreakdownSection({ title, value, children }: { title: string; value: ReactNode; children: ReactNode }) {
+  return (
+    <div className="border-t border-gray-100 pt-2">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="font-semibold text-gray-900">{title}</span>
+        <span className="tabular-nums font-semibold text-gray-900">{value}</span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** What each Quality check is for, in the order qualityChecks + incomeCheck
+ *  return them. */
+const CHECK_PURPOSE: string[] = [
+  "The trend is up: the price is above its 3PTL sell line.",
+  "There is a support line to put a stop under. None means a falling knife — nothing to sell against.",
+  "Fees come straight out of your return every year.",
+  `Recent form, against simply holding ${BENCHMARK} (the ASX 200).`,
+  `Over five years (three for a younger fund), did it beat simply holding ${BENCHMARK}?`,
+  "Consistency: how often a year in it would have made money.",
+  `How deep its worst fall in five years was, against ${BENCHMARK}.`,
+  `An income above your ${DEFAULT_BORROWING_RATE}% borrowing cost that the fund earned, rather than paid out of your own capital.`,
+];
+
+/** One fund's breakdown: the rank score, the 3PTL, net yield and every Quality
+ *  check, each with what it is for. */
+function EtfBreakdown({ r, rank, ranked }: { r: RankedEtf; rank: number | undefined; ranked: number }) {
+  if (r.error) {
+    return (
+      <div>
+        <p className="font-semibold text-gray-900">{r.code} — no data</p>
+        <p className="mt-1">{r.error}. A fund needs a year of monthly prices for a 3PTL reading; new listings show here until they have one.</p>
+      </div>
+    );
+  }
+  const pts = r.sentiment ? SENTIMENT_POINTS[r.sentiment] : null;
+  const passed = r.qualityChecks.filter((c) => c.pass).length;
+  const assessed = r.qualityChecks.filter((c) => c.pass !== null).length;
+  const src = r.yieldSrc === "sd" ? "Stock Doctor" : r.yieldSrc === "yahoo" ? "Yahoo — not in your Stock Doctor export" : "";
+  return (
+    <div className="space-y-2">
+      <div>
+        <p className="font-semibold text-gray-900">{r.code} <span className="font-normal text-gray-500">{r.name}</span></p>
+        <p className="text-gray-500">{rank ? `Rank ${rank} of ${ranked}` : "Not ranked"}</p>
+      </div>
+
+      <BreakdownSection title="Rank score" value={r.qavScore == null ? "—" : r.qavScore.toFixed(2)}>
+        {pts !== null && (
+          <p className="tabular-nums">
+            3PTL {r.sentiment} {pts >= 0 ? "+" : "−"}{Math.abs(pts)} × 100 = {pts * 100}
+            {" "}+ net yield {fmt(r.netYield, 2)} = {r.qavScore?.toFixed(2)}
+          </p>
+        )}
+        <Why>What the table is ordered by: the trend first, then the income you keep.</Why>
+      </BreakdownSection>
+
+      <BreakdownSection title="3PTL" value={r.sentiment ?? "—"}>
+        <p>
+          Read from the monthly total-return chart (distributions reinvested).
+          {r.priceSentiment ? ` The price-only chart reads ${r.priceSentiment}.` : ""}
+          {r.note ? ` ${r.note.charAt(0).toUpperCase()}${r.note.slice(1)}.` : ""}
+        </p>
+        <Why>The trend gate and the biggest part of the rank: Bullish +2, Watch and Josephine 0, Bearish −1.</Why>
+      </BreakdownSection>
+
+      <BreakdownSection title="Net yield" value={r.netYield == null ? "—" : `${fmt(r.netYield, 2)}%`}>
+        <p className="tabular-nums">
+          Yield {fmt(r.yieldPct, 1)}%{src ? ` (${src})` : ""}
+          {r.mer != null ? ` − MER ${fmt(r.mer, 2)}%` : " — no fee on file, so net is the gross yield"}
+        </p>
+        <Why>The income you keep after the fund&rsquo;s fee. It orders funds within a trend tier.</Why>
+      </BreakdownSection>
+
+      <BreakdownSection
+        title="Quality"
+        value={r.quality == null ? "—" : `${Math.round(r.quality * 100)}% · ${passed}/${assessed}`}
+      >
+        <ul className="mt-1 space-y-1.5">
+          {r.qualityChecks.map((c, i) => (
+            <li key={c.label} className="flex gap-2">
+              <span
+                className={`w-3 shrink-0 font-bold ${c.pass === null ? "text-gray-300" : c.pass ? "text-emerald-600" : "text-red-500"}`}
+                aria-label={c.pass === null ? "not assessed" : c.pass ? "pass" : "fail"}
+              >
+                {c.pass === null ? "–" : c.pass ? "✓" : "✗"}
+              </span>
+              <span className="min-w-0">
+                <span className="text-gray-900">{c.label}</span>
+                <span className="text-gray-500"> — {c.detail}</span>
+                {CHECK_PURPOSE[i] && <Why>{CHECK_PURPOSE[i]}</Why>}
+              </span>
+            </li>
+          ))}
+        </ul>
+        <Why>
+          A separate health check, not part of the rank: the share of the checks that could be
+          assessed which pass. A dash is a check that can&rsquo;t be assessed (too young, no fee on
+          file, not yet read from Stock Doctor) and is left out of the percentage.
+        </Why>
+      </BreakdownSection>
+    </div>
+  );
+}
+
+/** What each column is and what it is for — the ⓘ on its heading. */
+const COLUMN_HELP: Record<string, ReactNode> = {
+  rank: (
+    <>
+      <p className="font-semibold text-gray-900">Rank</p>
+      <p>Position by the rank score: the 3PTL tier × 100 (Bullish +2, Watch and Josephine 0, Bearish −1) plus net yield.</p>
+      <Why>The order to look at funds in — the trend first, then the income you keep. ⓘ beside a code shows a fund&rsquo;s own sum.</Why>
+    </>
+  ),
+  code: (
+    <>
+      <p className="font-semibold text-gray-900">Code</p>
+      <p>The ASX code; it links to the fund on Yahoo Finance. ⓘ beside it shows that fund&rsquo;s score breakdown.</p>
+    </>
+  ),
+  sentiment: (
+    <>
+      <p className="font-semibold text-gray-900">3PTL</p>
+      <p>
+        The three-point trend line reading, on the monthly total-return chart (distributions reinvested).
+        <strong> Bullish</strong>: above the sell line. <strong>Watch</strong>: between the buy and sell lines.
+        <strong> Josephine</strong>: above both but below last month&rsquo;s close — the uptick dip.
+        <strong> Bearish</strong>: below the sell line. &ldquo;px&rdquo; shows the price-only reading where it differs;
+        &ldquo;chart ↗&rdquo; opens TradingView.
+      </p>
+      <Why>The trend gate — the biggest part of the rank, as in the scorecard.</Why>
+    </>
+  ),
+  quality: (
+    <>
+      <p className="font-semibold text-gray-900">Quality</p>
+      <p>
+        The share of eight health checks a fund passes: 3PTL Bullish; a drawable sell line; MER at or below
+        the median; 1-year and long-run total return beating {BENCHMARK}; {Math.round(CONSISTENCY_BAR * 100)}%
+        of rolling 12-month windows positive; a shallower 5-year drawdown than {BENCHMARK}; and a 3-year
+        average yield above the {DEFAULT_BORROWING_RATE}% borrowing cost that total return covered. The small
+        figure is passes over checks assessed.
+      </p>
+      <Why>Separates a sound fund from one that only ranks well on its yield. It is not part of the rank.</Why>
+    </>
+  ),
+  price: (
+    <>
+      <p className="font-semibold text-gray-900">Price</p>
+      <p>The latest unit price, from Yahoo Finance at the last run.</p>
+    </>
+  ),
+  yield: (
+    <>
+      <p className="font-semibold text-gray-900">Yield %</p>
+      <p>
+        Trailing 12-month distribution yield — Stock Doctor&rsquo;s, from your whole-market export, with special
+        distributions left out. Grey italics: Yahoo&rsquo;s figure, for a fund Stock Doctor does not list.
+      </p>
+      <Why>The income the fund pays, before its fee.</Why>
+    </>
+  ),
+  mer: (
+    <>
+      <p className="font-semibold text-gray-900">MER %</p>
+      <p>The annual management fee, from Market Index. Blank for most LICs, which have no fee on file.</p>
+      <Why>Taken off the yield to get net yield, and one of the Quality checks.</Why>
+    </>
+  ),
+  net: (
+    <>
+      <p className="font-semibold text-gray-900">Net %</p>
+      <p>Yield minus MER.</p>
+      <Why>The income you keep. It orders funds within each trend tier of the rank.</Why>
+    </>
+  ),
+  returns: (
+    <>
+      <p className="font-semibold text-gray-900">6M / 1Y / 3Y / 5Y %</p>
+      <p>Total return over each period: the price change plus distributions reinvested. Cumulative, not per year. Blank when the fund is younger than the period.</p>
+      <Why>What holding the fund actually returned — the basis of two Quality checks.</Why>
+    </>
+  ),
+  liq: (
+    <>
+      <p className="font-semibold text-gray-900">3M $/day</p>
+      <p>Average daily value traded over the last three months.</p>
+      <Why>Liquidity: a thinly traded fund has wider spreads and is harder to get out of. The Min ADT filter hides them.</Why>
+    </>
+  ),
+};
