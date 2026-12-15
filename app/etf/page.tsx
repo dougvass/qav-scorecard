@@ -315,18 +315,17 @@ function qualityChecks(f: QualityInput, bench: QualityInput | null): CheckResult
 }
 
 /** The eighth check — see THE EIGHTH CHECK above. `rows` is the fund's Stock
- *  Doctor distributions (undefined: not in the read); `read` says whether
- *  there has been a read at all; `asOf` is when the run's prices were taken. */
+ *  Doctor distributions (undefined: none read, for the reason `whyNone`);
+ *  `asOf` is when the run's prices were taken. */
 function incomeCheck(
   f: { perf: Perf; price: number | null; close12: number | null; close24: number | null },
   rows: DistRow[] | undefined,
-  read: boolean,
+  whyNone: string,
   asOf: number | null,
   rate: number,
 ): CheckResult {
   const label = `3y average yield above the ${rate}% borrowing cost, covered by total return`;
-  if (!read) return { label, pass: null, detail: "distributions not read from Stock Doctor yet" };
-  if (!rows) return { label, pass: null, detail: "not in the Stock Doctor distributions read" };
+  if (!rows) return { label, pass: null, detail: whyNone };
   if (f.perf.r3y == null) return { label, pass: null, detail: "under 3 years old" };
   if (asOf == null) return { label, pass: null, detail: "re-run the ranking" };
   const ys = yearlyYields(rows, asOf, [f.price, f.close12, f.close24]);
@@ -429,6 +428,32 @@ function fmt(n: number | null | undefined, dp = 2): string {
 }
 
 // Signed one-dp percentage for the performance columns (e.g. "+12.4", "−3.1").
+// Stock Doctor's request limit — see STOCK DOCTOR'S LIMIT in the page.
+const DIST_BATCH = 100;
+const DIST_GAP_MS = 11 * 60_000;
+const DIST_STALE_MS = 7 * 24 * 3600_000;
+/** When the next batch may start (ms). This browser only, not synced: it is
+ *  this Stock Doctor session's limit, and a reload must not reset it. */
+const DIST_NOT_BEFORE_KEY = "qav_sd_dist_not_before";
+function distNotBefore(): number {
+  try { const v = Number(localStorage.getItem(DIST_NOT_BEFORE_KEY)); return isFinite(v) ? v : 0; } catch { return 0; }
+}
+function setDistNotBefore(ms: number): void {
+  try { localStorage.setItem(DIST_NOT_BEFORE_KEY, String(Math.round(ms))); } catch { /* storage refused: the timer still waits */ }
+}
+/** Stock Doctor's "15/12/2026 5:50 pm", in this browser's time; null if not that. */
+function parseSdTime(s?: string): number | null {
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})\s*([ap])m$/i.exec((s ?? "").trim());
+  if (!m) return null;
+  const h = (Number(m[4]) % 12) + (m[6].toLowerCase() === "p" ? 12 : 0);
+  const t = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]), h, Number(m[5])).getTime();
+  return isNaN(t) ? null : t;
+}
+/** "5:50 pm" */
+function fmtTime(ms: number): string {
+  return new Date(ms).toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" });
+}
+
 /** "15 Dec" from an ISO time; the raw string if it does not parse. */
 function fmtDay(iso: string): string {
   const t = Date.parse(iso);
@@ -665,7 +690,15 @@ export default function Page() {
       const yieldSrc: RankedEtf["yieldSrc"] = inSd ? "sd" : r.yieldPct !== null ? "yahoo" : null;
       const checks = r.error ? [] : [
         ...qualityChecks(r, bench),
-        incomeCheck(r, dist?.data[r.code], !!dist, runAt, DEFAULT_BORROWING_RATE),
+        incomeCheck(
+          r,
+          dist?.data[r.code],
+          !dist ? "distributions not read from Stock Doctor yet"
+            : dist.at[r.code] ? "Stock Doctor shows no distribution table for it"
+            : "not read from Stock Doctor yet — read 100 funds at a time",
+          runAt,
+          DEFAULT_BORROWING_RATE,
+        ),
       ];
       return {
         ...r,
@@ -681,29 +714,90 @@ export default function Page() {
   }, [rows, sdYields, dist, runAt]);
 
   // Reading the distributions: the listening Stock Doctor tab (the one whose
-  // bookmark opened this tab) fetches every fund's table and posts it back.
+  // bookmark opened this tab) fetches each fund's table and posts it back.
+  //
+  // STOCK DOCTOR'S LIMIT, found 15 Dec 2026 when a read of all 529 funds at
+  // once stopped at 136: about 150 requests in any ten minutes, then "Too many
+  // requests" to everything — his own browsing included — until the ten
+  // minutes are up. So a read is a BATCH of 100, and the next may not start
+  // until eleven minutes after the last one did, or after the time Stock Doctor
+  // gives if it did hit the limit. That time is kept in this browser, so a
+  // reload cannot start a batch early. While this tab and the Stock Doctor tab
+  // stay open the batches carry on by themselves until every fund is read.
+  // Never-read funds go first, highest Stock Doctor yield first (the ones the
+  // 9.9% test can pass), then the oldest reads once they are a week old.
   const [distBusy, setDistBusy] = useState(false);
   const [distMsg, setDistMsg] = useState<string | null>(null);
+  const [nextAt, setNextAt] = useState<number | null>(null);
   const busyRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const runRef = useRef<(manual: boolean) => Promise<void>>(async () => {});
   const latest = useRef({ universe, sdYields });
   latest.current = { universe, sdYields };
 
-  const readDistributions = useCallback(async (auto: boolean) => {
-    if (busyRef.current) return;
+  /** The funds to read from: the universe, less any Stock Doctor's export
+   *  does not list (when the export is here to say). */
+  const readable = useCallback((): string[] => {
     const { universe: u, sdYields: y } = latest.current;
-    // Only the funds Stock Doctor lists, when its export is here to say which.
-    const codes = u.map((e) => e.code).filter((c) => y.size === 0 || y.has(c));
+    return u.map((e) => e.code).filter((c) => y.size === 0 || y.has(c));
+  }, []);
+
+  /** The funds still to read, in order: never read (highest yield first), then
+   *  read over a week ago (oldest first). `all` takes every read fund, oldest
+   *  first, after the never-read ones — for a Refresh pressed by hand. */
+  const pending = useCallback((d: StoredSdDistributions | null, all: boolean): string[] => {
+    const y = latest.current.sdYields;
+    const at = d?.at ?? {};
+    const codes = readable();
+    const never = codes.filter((c) => !at[c]).sort((a, b) => (y.get(b) ?? -1) - (y.get(a) ?? -1));
+    const read = codes.filter((c) => at[c]).sort((a, b) => Date.parse(at[a]) - Date.parse(at[b]));
+    const staleBefore = Date.now() - DIST_STALE_MS;
+    return [...never, ...(all ? read : read.filter((c) => Date.parse(at[c]) < staleBefore))];
+  }, [readable]);
+
+  const scheduleNext = useCallback((ms: number) => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+    const when = Date.now() + Math.max(ms, 1000);
+    setNextAt(when);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      setNextAt(null);
+      void runRef.current(false);
+    }, Math.max(ms, 1000));
+  }, []);
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+
+  const readDistributions = useCallback(async (manual: boolean) => {
+    if (busyRef.current) return;
+    const prev = loadSdDistributions();
+    const todo = pending(prev, manual);
+    if (!todo.length) return;
     const bridge = await pingBridge();
     if (!bridge) {
-      if (!auto) {
-        setDistMsg("Stock Doctor is not connected to this tab. On Stock Doctor’s Stock Filter page click your QAV bookmark, come to this page from the scorecard tab it opens, then press Refresh again.");
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+      setNextAt(null);
+      if (manual || prev) {
+        setDistMsg(
+          (manual ? "Stock Doctor is not connected to this tab. " : "") +
+          "To read distributions, click your QAV bookmark on Stock Doctor’s Stock Filter page, come to this page from the scorecard tab it opens" +
+          (manual ? ", then press Refresh again." : ", and leave both tabs open."),
+        );
       }
       return;
     }
+    const wait = distNotBefore() - Date.now();
+    if (wait > 0) {
+      setDistMsg(`Stock Doctor allows about 150 requests in ten minutes, so distributions are read 100 funds at a time, eleven minutes apart. The next batch starts at ${fmtTime(Date.now() + wait)} — keep this tab and the Stock Doctor tab open.`);
+      scheduleNext(wait);
+      return;
+    }
+    const batch = todo.slice(0, DIST_BATCH);
+    const startedAt = Date.now();
+    setDistNotBefore(startedAt + DIST_GAP_MS);
     busyRef.current = true;
     setDistBusy(true);
-    setDistMsg(`Reading distributions from Stock Doctor… 0/${codes.length}`);
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    setDistMsg(`Reading distributions from Stock Doctor… 0/${batch.length}`);
+    const id = `${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
     const res = await new Promise<BridgeDistResult | "old" | "timeout">((resolve) => {
       let started = false;
       const finish = (v: BridgeDistResult | "old" | "timeout") => {
@@ -727,8 +821,8 @@ export default function Page() {
       // 15 Dec still answers the ping but never this, so silence means an old
       // one (allowing for a history read already queued ahead of it).
       const noStart = setTimeout(() => { if (!started) finish("old"); }, 45_000);
-      const giveUp = setTimeout(() => finish("timeout"), 6 * 60_000);
-      if (!requestDistributionsVia(bridge, codes, id)) finish("timeout");
+      const giveUp = setTimeout(() => finish("timeout"), 4 * 60_000);
+      if (!requestDistributionsVia(bridge, batch, id)) finish("timeout");
     });
     busyRef.current = false;
     setDistBusy(false);
@@ -738,35 +832,61 @@ export default function Page() {
     }
     if (res === "timeout") { setDistMsg("Stock Doctor did not finish answering. Press Refresh to try again."); return; }
     if (res.signedOut) { setDistMsg("Stock Doctor has signed you out. Sign in there, click the bookmark again, then press Refresh."); return; }
-    const data = cleanData(res.data);
-    const failed = Array.isArray(res.failed) ? res.failed.filter((c) => typeof c === "string") : [];
-    if (Object.keys(data).length === 0) { setDistMsg("Stock Doctor returned no distributions; nothing was changed."); return; }
-    // A fund whose request failed this time keeps what the last read had.
-    const prev = loadSdDistributions();
-    for (const c of failed) if (prev?.data[c] && !data[c]) data[c] = prev.data[c];
-    const next: StoredSdDistributions = { readAt: new Date().toISOString(), data };
-    const kept = saveSdDistributions(next);
-    setDist(next);
-    setDistMsg(
-      `Read ${Object.keys(data).length} funds’ distributions from Stock Doctor.` +
-      (failed.length ? ` ${failed.length} did not answer (${failed.slice(0, 8).join(", ")}${failed.length > 8 ? "…" : ""}) — press Refresh to retry them.` : "") +
-      (kept ? "" : " This browser is full, so the read is not kept after this visit."),
-    );
-  }, []);
+    const strs = (v: unknown) => (Array.isArray(v) ? v.filter((c): c is string => typeof c === "string") : []);
+    const got = cleanData(res.data);
+    const missing = strs(res.missing);
+    const failed = strs(res.failed);
+    const retryAt = res.throttled ? parseSdTime(res.retryAfter) : null;
+    if (res.throttled) setDistNotBefore(Math.max(startedAt + DIST_GAP_MS, (retryAt ?? startedAt + DIST_GAP_MS) + 60_000));
+    const n = Object.keys(got).length + missing.length;
+    if (n === 0 && !res.throttled) { setDistMsg("Stock Doctor returned no distributions; nothing was changed."); return; }
+    // Merged into what is kept: a fund not read this time keeps its last read.
+    const now = new Date().toISOString();
+    const base = loadSdDistributions();
+    const data = { ...(base?.data ?? {}), ...got };
+    const at = { ...(base?.at ?? {}) };
+    for (const c of [...Object.keys(got), ...missing]) at[c] = now;
+    const next: StoredSdDistributions = { readAt: now, data, at };
+    const kept = n > 0 ? saveSdDistributions(next) : true;
+    if (n > 0) setDist(next);
+    const all = readable();
+    const done = all.filter((c) => at[c]).length;
+    const left = pending(next, false).length;
+    let msg = `Read ${n} funds from Stock Doctor — ${done} of ${all.length} now read.`;
+    if (res.throttled) {
+      msg += ` Stock Doctor’s ten-minute request limit was reached${res.retryAfter ? ` (it answers again after ${res.retryAfter})` : ""}.`;
+    }
+    if (failed.length) msg += ` ${failed.length} did not answer and will be tried again.`;
+    if (left > 0) {
+      const wait2 = distNotBefore() - Date.now();
+      msg += ` ${left} to go: the next batch starts at ${fmtTime(Date.now() + Math.max(wait2, 0))} — keep this tab and the Stock Doctor tab open.`;
+      scheduleNext(wait2);
+    }
+    if (!kept) msg += " This browser is full, so the read is not kept after this visit.";
+    setDistMsg(msg);
+  }, [pending, readable, scheduleNext]);
+  runRef.current = readDistributions;
 
-  // When this tab is connected to Stock Doctor and the last read is over a
-  // week old (or there is none), read again without being asked. Once per
-  // visit; when it is not connected, it stays quiet — the button explains.
+  // When this tab is connected to Stock Doctor and some funds were never read
+  // or were read over a week ago, start reading without being asked. Once per
+  // visit; when it is not connected, it stays quiet unless there has been a
+  // read before (then it says how to connect).
   const autoTried = useRef(false);
   useEffect(() => {
     if (!sdLoaded || autoTried.current) return;
     autoTried.current = true;
-    const age = dist ? Date.now() - Date.parse(dist.readAt) : Infinity;
-    if (age < 7 * 24 * 3600 * 1000) return;
+    if (pending(dist, false).length === 0) return;
     // Not cleared on re-render: a tab coming back into view re-reads the
     // stores, and that must not cancel the one attempt this visit makes.
-    setTimeout(() => { void readDistributions(true); }, 800);
-  }, [sdLoaded, dist, readDistributions]);
+    setTimeout(() => { void runRef.current(false); }, 800);
+  }, [sdLoaded, dist, pending]);
+
+  // For the status line: how many of the readable funds have been read.
+  const { readCount, readableCount } = useMemo(() => {
+    const codes = universe.map((e) => e.code).filter((c) => sdYields.size === 0 || sdYields.has(c));
+    const at = dist?.at ?? {};
+    return { readCount: codes.filter((c) => at[c]).length, readableCount: codes.length };
+  }, [universe, sdYields, dist]);
 
   // Restore the last run from localStorage on mount.
   useEffect(() => {
@@ -1065,16 +1185,19 @@ export default function Page() {
           )}{" "}
           Distribution history:{" "}
           {dist ? (
-            <>read from Stock Doctor {fmtDay(dist.readAt)} ({Object.keys(dist.data).length} funds).</>
+            <>
+              {readCount} of {readableCount} funds read from Stock Doctor (latest {fmtDay(dist.readAt)}).
+              {nextAt && !distBusy && <> Next batch of 100 at {fmtTime(nextAt)}.</>}
+            </>
           ) : (
             <>not read from Stock Doctor yet, so the income check is not assessed.</>
           )}{" "}
           <button
             type="button"
-            onClick={() => { void readDistributions(false); }}
+            onClick={() => { void readDistributions(true); }}
             disabled={distBusy}
             className="text-indigo-600 underline hover:text-indigo-800 disabled:opacity-50"
-            title="Read every fund's distributions from Stock Doctor through your QAV bookmark (about a minute)"
+            title="Read the next 100 funds' distributions from Stock Doctor through your QAV bookmark. Stock Doctor allows about 150 requests in ten minutes, so batches run eleven minutes apart."
           >
             {distBusy ? "reading…" : "Refresh from Stock Doctor"}
           </button>

@@ -49,11 +49,16 @@ export const SD_DISTRIBUTIONS_KEY = "qav_sd_distributions_v1";
 export type DistRow = [string, number, string];
 
 export interface StoredSdDistributions {
-  /** When the read finished (ISO). */
+  /** When the latest batch finished (ISO). */
   readAt: string;
   /** Every fund Stock Doctor answered for, with its payments over the last
    *  four years (an empty list: a fund that paid nothing in that time). */
   data: Record<string, DistRow[]>;
+  /** When each fund was last read (ISO) — including one Stock Doctor showed no
+   *  distribution table for, which is in `at` but not in `data`. Stock Doctor
+   *  limits requests to about 150 in ten minutes, so the funds are read in
+   *  batches of 100, never-read first and then the oldest; this says which. */
+  at: Record<string, string>;
 }
 
 function isRow(r: unknown): r is DistRow {
@@ -74,13 +79,26 @@ export function cleanData(raw: unknown): Record<string, DistRow[]> {
   return out;
 }
 
+/** Keep only codes with an ISO-ish time. */
+export function cleanAt(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [code, t] of Object.entries(raw as Record<string, unknown>)) {
+    if (/^[A-Z0-9]{2,6}$/.test(code) && typeof t === "string" && !isNaN(Date.parse(t))) out[code] = t;
+  }
+  return out;
+}
+
 export function loadSdDistributions(): StoredSdDistributions | null {
   try {
     const raw = localStorage.getItem(SD_DISTRIBUTIONS_KEY);
     if (!raw) return null;
     const p = JSON.parse(raw) as Partial<StoredSdDistributions>;
     if (!p || typeof p.readAt !== "string") return null;
-    return { readAt: p.readAt, data: cleanData(p.data) };
+    const data = cleanData(p.data);
+    // A store from before `at` existed: every fund in it was read at readAt.
+    const at = p.at ? cleanAt(p.at) : Object.fromEntries(Object.keys(data).map((c) => [c, p.readAt as string]));
+    return { readAt: p.readAt, data, at };
   } catch {
     return null;   // unreadable is the same as absent
   }

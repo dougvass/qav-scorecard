@@ -78,11 +78,18 @@
  *   - FUND DISTRIBUTIONS. The same listening Stock Doctor tab, asked with a
  *     list of codes, reads each one's distribution table from
  *     `/Dividends/Details/<CODE>` — the request Stock Doctor's own dividend
- *     page makes, about half a second each, four at a time — and posts back
- *     the last four years of payments (ex-date, cents, type). No frame and no
- *     page render: it is a plain fetch in his signed-in session. A progress
- *     message goes back every twenty funds, and one at the start, so the page
- *     can tell an old bookmark (which never answers) from a slow one.
+ *     page makes, two at a time — and posts back the last four years of
+ *     payments (ex-date, cents, type). No frame and no page render: it is a
+ *     plain fetch in his signed-in session. A progress message goes back every
+ *     twenty funds, and one at the start, so the page can tell an old bookmark
+ *     (which never answers) from a slow one.
+ *     STOCK DOCTOR'S LIMIT. It allows about 150 requests in any ten minutes,
+ *     then answers "Too many requests" to everything — his own browsing too —
+ *     until the ten minutes are up. The first read of all 529 funds at once
+ *     ran into it after 136 (15 Dec 2026). So the page asks for 100 at a time,
+ *     eleven minutes apart; this reads no more than 120 per request whatever
+ *     it is asked; and it stops at the first "Too many requests" page and says
+ *     so (`throttled`), rather than spending the rest of the list on it.
  *   An older bookmark's listener is already installed on a Stock Doctor page
  *   that has not been reloaded; the new bookmark then adds a listener for this
  *   request alone, so the older one's history reads are not doubled.
@@ -170,6 +177,11 @@ export interface BridgeDistResult {
   failed: string[];
   /** The session had expired: the read stopped at the first sign of it. */
   signedOut: boolean;
+  /** Stock Doctor's ten-minute request limit was reached and the read stopped:
+   *  the codes in none of the lists above were not read. `retryAfter` is its
+   *  own wording of when it answers again ("15/12/2026 5:50 pm"), or "". */
+  throttled?: boolean;
+  retryAfter?: string;
 }
 
 export function isBridgeDistMessage(d: unknown, id: string): d is BridgeDistProgress | BridgeDistResult {
@@ -401,8 +413,13 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
     var enqueue = function (fn) { window.__qavQueue = window.__qavQueue.then(fn).catch(function () {}); };
     // FUND DISTRIBUTIONS: each code's table from the request Stock Doctor's own
     // dividend page makes. The last four years only; the page keeps three.
+    // Stock Doctor allows only so many requests in ten minutes (about 150) and
+    // then answers every one with a "Too many requests" page until the ten
+    // minutes are up. So the QAV page asks for 100 at a time, this reads at
+    // most 120 whatever it is asked, two at a time, and it stops at the first
+    // such page rather than going on into the limit.
     var readDist = async function (src, rid, dcodes) {
-      var data = {}, missing = [], failed = [], gone = false, k = 0, done = 0, total = dcodes.length;
+      var data = {}, missing = [], failed = [], gone = false, slow = false, retry = "", k = 0, done = 0, total = dcodes.length;
       var cut = new Date(); cut.setFullYear(cut.getFullYear() - 4);
       var cutIso = cut.toISOString().slice(0, 10);
       var tell = function () { try { src.postMessage({ type: "qav-distributions-progress", id: rid, done: done, total: total }, QAV); } catch (x) {} };
@@ -410,6 +427,12 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
         try {
           var res = await fetch("/Dividends/Details/" + c, { credentials: "same-origin" });
           var t = await res.text();
+          if (/Too many requests/i.test(t) && !/Ex Date/i.test(t)) {
+            slow = true;
+            var rm = /again after\s+([0-9\/]+\s+[0-9:]+\s*[ap]m)/i.exec(t);
+            if (rm) retry = rm[1];
+            return;
+          }
           if (!/\/Dividends\/Details\//i.test(res.url) || /type=.?password/i.test(t)) { gone = true; return; }
           if (!res.ok) { failed.push(c); return; }
           var doc = new DOMParser().parseFromString(t, "text/html");
@@ -427,18 +450,21 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
         } catch (x) { failed.push(c); }
       };
       var worker = async function () {
-        while (k < total && !gone) {
+        while (k < total && !gone && !slow) {
           var c = dcodes[k++];
           await one(c);
+          if (slow) break;
           done++;
           if (done % 20 === 0) { say("reading fund distributions… " + done + "/" + total); tell(); }
         }
       };
       say("reading fund distributions… 0/" + total);
       tell();
-      await Promise.all([worker(), worker(), worker(), worker()]);
-      try { src.postMessage({ type: "qav-distributions", id: rid, total: total, data: data, missing: missing, failed: failed, signedOut: gone }, QAV); } catch (x) {}
-      say(gone ? "Stock Doctor has signed you out — sign in, then press Refresh on the QAV ETF page" : "distributions for " + Object.keys(data).length + " funds sent to QAV ✓");
+      await Promise.all([worker(), worker()]);
+      try { src.postMessage({ type: "qav-distributions", id: rid, total: total, data: data, missing: missing, failed: failed, signedOut: gone, throttled: slow, retryAfter: retry }, QAV); } catch (x) {}
+      say(gone ? "Stock Doctor has signed you out — sign in, then press Refresh on the QAV ETF page"
+        : slow ? "Stock Doctor’s ten-minute request limit reached after " + Object.keys(data).length + " funds — QAV reads the rest later"
+        : "distributions for " + Object.keys(data).length + " funds sent to QAV ✓");
       later(8000);
     };
     if (!window.__qavDistListener) {
@@ -446,7 +472,7 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
       window.addEventListener("message", function (e) {
         if (e.origin !== QAV || !e.data || !e.source || e.data.type !== "qav-distributions-request" || !Array.isArray(e.data.codes)) return;
         var src = e.source, rid = String(e.data.id || "").slice(0, 64);
-        var dcodes = e.data.codes.map(String).filter(function (c) { return /^[A-Z0-9]{2,6}$/.test(c); }).slice(0, 1000);
+        var dcodes = e.data.codes.map(String).filter(function (c) { return /^[A-Z0-9]{2,6}$/.test(c); }).slice(0, 120);
         enqueue(function () { return readDist(src, rid, dcodes); });
       });
     }
