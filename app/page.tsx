@@ -711,8 +711,8 @@ function SdBookmarklet({ compact }: { compact?: boolean }) {
         <strong>{SD_FILTER_NAME}</strong>, fetches the export and loads it here — no file, no upload.
         It also brings Stock Doctor&apos;s whole market for the code lookup (it doesn&apos;t change the
         table), it reads PE and equity history for the lookup&apos;s <em>Read history</em> button, and
-        it reads fund distributions for the ETF &amp; LIC page. A bookmark dragged before 15 Dec 2026
-        cannot read distributions: drag this one again and delete the old one.
+        it brings the dividend figures the ETF &amp; LIC page&apos;s income check needs. A bookmark dragged
+        before 16 Dec 2026 does not bring those figures: drag this one again and delete the old one.
         {compact && (
           <button onClick={() => setOpen(false)} className="ml-2 underline text-indigo-500 hover:text-indigo-700">hide</button>
         )}

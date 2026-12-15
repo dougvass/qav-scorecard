@@ -103,6 +103,13 @@ export function parseStockDoctorText(text: string): StockRow[] {
     "CEO/MD + Chairman Holdings ($)",
     "All Directors' Holdings ($)",
     "ROIC (%)",
+    // The whole-market export's dividend columns (lib/sd-bridge.ts, 16 Dec
+    // 2026), for the ETF page's income check. Values of 1,000 and over come
+    // quoted with a thousands comma, which parseNum strips.
+    "DPS (c)",
+    "Special DPS (¢)",
+    "DPS Gth 1yr (%)",
+    "DPS Gth 2yr (%)",
   ]);
 
   function parseNum(val: string): number | null {

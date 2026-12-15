@@ -97,6 +97,16 @@
  *   request alone, so the older one's history reads are not doubled.
  */
 
+/*
+ * ADDED 2026-12-16: four dividend columns on the whole-market export — DPS,
+ * special DPS, DPS growth 1 yr and DPS growth 2 yr (Stock Doctor criteria
+ * 318, 336, 310, 313, operand "Any", so nothing is screened out). They ride
+ * on the export the bookmark already makes, so they cost no extra request.
+ * The ETF page rebuilds each fund's last three years of distributions from
+ * them (lib/sd-distributions.ts, `exportYears`) and reads distribution pages
+ * only for the funds they cannot cover. Another drag of the bookmark.
+ */
+
 /** The only origin a CSV is accepted from. */
 export const SD_ORIGIN = "https://www.stockdoctor.com.au";
 
@@ -378,6 +388,24 @@ const BOOKMARKLET_SOURCE = String.raw`(async function () {
       var all = JSON.parse(JSON.stringify(model));
       if (all.SubGroups && all.SubGroups.length) throw new Error("the filter has sub-groups");
       for (var a = 0; a < all.FilterItems.length; a++) all.FilterItems[a].Operand = "Any";
+      // Four dividend columns for the ETF page's income check, added to this
+      // export only (16 Dec 2026): DPS, special DPS and DPS growth over 1 and
+      // 2 years. Taken from Stock Doctor's own criteria catalogue on this
+      // page, so a criterion it renames is simply left out, never guessed.
+      try {
+        var cat = {};
+        (window.defaultFilterItemObjects || []).forEach(function (g) {
+          (g.GroupFilterItems || []).forEach(function (it) { cat[it.Id] = it; });
+        });
+        var have = {};
+        all.FilterItems.forEach(function (it) { have[it.Id] = true; });
+        [318, 336, 310, 313].forEach(function (id) {
+          var it = cat[id];
+          if (!it || have[id]) return;
+          all.FilterItems.push({ Id: it.Id, Name: it.Name, DisplayName: it.DisplayName, Type: it.Type, Operand: "Any",
+            Values: null, EnumValues: it.EnumValues, IsEnum: it.IsEnum, IsPercentage: it.IsPercentage });
+        });
+      } catch (cerr) { /* the export goes without them */ }
       body.set("csvModel", JSON.stringify(all));
       body.set("csvIncludeUnknownGics", "true");
       var mg = await post(body);

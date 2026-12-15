@@ -13,6 +13,7 @@ import { loadSdMarket, SD_MARKET_STORAGE_KEY, type StoredSdMarket } from "@/lib/
 import { parseStockDoctorText } from "@/lib/csv-parser";
 import {
   loadSdDistributions, saveSdDistributions, cleanData, yearlyYields,
+  ExportDividends, EXPORT_DIVIDEND_COLUMNS, exportYears, yieldsFromCents,
   SD_DISTRIBUTIONS_KEY, type StoredSdDistributions, type DistRow,
 } from "@/lib/sd-distributions";
 import {
@@ -212,8 +213,12 @@ interface RankedEtf {
 // Each year's yield is that year's ordinary distributions over the unit price
 // at the end of it. The distributions are STOCK DOCTOR'S, specials left out as
 // its own yield leaves them out, read through the bookmark: Yahoo records many
-// funds' June payments twice. A fund under three years old, or one not yet read
-// from Stock Doctor, is not assessable. The borrowing cost is the scorecard's
+// funds' June payments twice. Since 2026-12-16 they come first from four
+// dividend columns on the whole-market export (DPS and its growth over one and
+// two years rebuild all three years — lib/sd-distributions.ts, `exportYears`),
+// and from each fund's distribution page only where those columns cannot
+// rebuild them. A fund under three years old, or one neither source covers
+// yet, is not assessable. The borrowing cost is the scorecard's
 // default, DEFAULT_BORROWING_RATE: its Rates panel is not remembered between
 // visits and this page has none, so a "what if" rate there never reaches here.
 //
@@ -334,21 +339,28 @@ function qualityChecks(f: QualityInput, bench: QualityInput | null): CheckResult
   ];
 }
 
-/** The eighth check — see THE EIGHTH CHECK above. `rows` is the fund's Stock
- *  Doctor distributions (undefined: none read, for the reason `whyNone`);
- *  `asOf` is when the run's prices were taken. */
+/** Where a fund's three years of distributions come from: rebuilt from the
+ *  whole-market export, or read from its distribution page. */
+type IncomeSource =
+  | { kind: "export"; cents: [number, number, number] }
+  | { kind: "pages"; rows: DistRow[] };
+
+/** The eighth check — see THE EIGHTH CHECK above. `src` is undefined when
+ *  neither source has the fund, for the reason `whyNone`; `asOf` is when the
+ *  run's prices were taken. */
 function incomeCheck(
   f: { perf: Perf; price: number | null; close12: number | null; close24: number | null },
-  rows: DistRow[] | undefined,
+  src: IncomeSource | undefined,
   whyNone: string,
   asOf: number | null,
   rate: number,
 ): CheckResult {
   const label = `3y average yield above the ${rate}% borrowing cost, covered by total return`;
-  if (!rows) return { label, pass: null, detail: whyNone };
   if (f.perf.r3y == null) return { label, pass: null, detail: "under 3 years old" };
-  if (asOf == null) return { label, pass: null, detail: "re-run the ranking" };
-  const ys = yearlyYields(rows, asOf, [f.price, f.close12, f.close24]);
+  if (!src) return { label, pass: null, detail: whyNone };
+  if (src.kind === "pages" && asOf == null) return { label, pass: null, detail: "re-run the ranking" };
+  const prices: [number | null, number | null, number | null] = [f.price, f.close12, f.close24];
+  const ys = src.kind === "export" ? yieldsFromCents(src.cents, prices) : yearlyYields(src.rows, asOf as number, prices);
   if (ys[0] === null || ys[1] === null || ys[2] === null) {
     return { label, pass: null, detail: "no unit price one or two years ago — re-run the ranking" };
   }
@@ -361,7 +373,8 @@ function incomeCheck(
     label,
     pass,
     detail: `average ${avg.toFixed(1)}% (this year ${y0.toFixed(1)}, last year ${y1.toFixed(1)}, the year before ${y2.toFixed(1)}); ` +
-      `total return ${trPa.toFixed(1)}% a year${why ? " — " + why : ""}`,
+      `total return ${trPa.toFixed(1)}% a year${why ? " — " + why : ""}` +
+      (src.kind === "export" ? " · from Stock Doctor's export" : " · from Stock Doctor's distribution pages"),
   };
 }
 
@@ -686,20 +699,43 @@ export default function Page() {
   }, []);
 
   /** Code -> Stock Doctor's yield (null: listed with no yield). Absent: not in
-   *  the export, or no export on this device — then Yahoo's figure stands. */
-  const sdYields = useMemo(() => {
+   *  the export, or no export on this device — then Yahoo's figure stands.
+   *  With it, `sdDividends`: each fund's dividend columns, when the export has
+   *  them — a bookmark dragged before 16 Dec 2026 brings an export without,
+   *  and then every fund falls back to its distribution page. */
+  const { sdYields, sdDividends } = useMemo(() => {
     const m = new Map<string, number | null>();
-    if (!sdMarket) return m;
+    const d = new Map<string, ExportDividends>();
+    if (!sdMarket) return { sdYields: m, sdDividends: d };
     try {
-      for (const r of parseStockDoctorText(sdMarket.text)) {
+      const num = (v: unknown): number | null => typeof v === "number" && isFinite(v) ? v : null;
+      const parsed = parseStockDoctorText(sdMarket.text);
+      const hasCols = parsed.length > 0 && EXPORT_DIVIDEND_COLUMNS.dps in parsed[0];
+      for (const r of parsed) {
         const code = String(r.Code ?? "").trim().toUpperCase();
         if (!code) continue;
-        const v = r["Div Yield (%)"];
-        m.set(code, typeof v === "number" && isFinite(v) ? v : null);
+        m.set(code, num(r["Div Yield (%)"]));
+        if (hasCols) {
+          d.set(code, {
+            dps: num(r[EXPORT_DIVIDEND_COLUMNS.dps]),
+            special: num(r[EXPORT_DIVIDEND_COLUMNS.special]),
+            g1: num(r[EXPORT_DIVIDEND_COLUMNS.g1]),
+            g2: num(r[EXPORT_DIVIDEND_COLUMNS.g2]),
+          });
+        }
       }
     } catch { /* an unreadable export is the same as none */ }
-    return m;
+    return { sdYields: m, sdDividends: d };
   }, [sdMarket]);
+
+  /** A fund's three years for the income check: the export's rebuild where it
+   *  can make one, else the fund's distribution page if it has been read. */
+  const incomeSource = useCallback((code: string): IncomeSource | undefined => {
+    const cents = exportYears(sdDividends.get(code));
+    if (cents) return { kind: "export", cents };
+    const rows = dist?.data[code];
+    return rows ? { kind: "pages", rows } : undefined;
+  }, [sdDividends, dist]);
 
   // What is on screen: the run's rows with Stock Doctor's yield where it has
   // the fund, the rank that follows from it, and all eight Quality checks.
@@ -714,10 +750,13 @@ export default function Page() {
         ...qualityChecks(r, bench),
         incomeCheck(
           r,
-          dist?.data[r.code],
-          !dist ? "distributions not read from Stock Doctor yet"
-            : dist.at[r.code] ? "Stock Doctor shows no distribution table for it"
-            : "not read from Stock Doctor yet — read 40 funds at a time",
+          incomeSource(r.code),
+          sdDividends.size === 0
+            ? (!dist ? "distributions not read from Stock Doctor yet — click your QAV bookmark on Stock Doctor"
+              : dist.at[r.code] ? "Stock Doctor shows no distribution table for it"
+              : "not read from Stock Doctor yet — read 40 funds at a time")
+            : dist?.at[r.code] ? "Stock Doctor shows no distribution table for it"
+            : "Stock Doctor's export cannot rebuild its last three years — its distribution page is still to be read",
           runAt,
           DEFAULT_BORROWING_RATE,
         ),
@@ -733,7 +772,7 @@ export default function Page() {
         quality: qualityScore(checks),
       };
     });
-  }, [rows, sdYields, dist, runAt]);
+  }, [rows, sdYields, sdDividends, dist, runAt, incomeSource]);
 
   // Reading the distributions: the listening Stock Doctor tab (the one whose
   // bookmark opened this tab) fetches each fund's table and posts it back.
@@ -756,14 +795,22 @@ export default function Page() {
   const busyRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const runRef = useRef<(manual: boolean) => Promise<void>>(async () => {});
-  const latest = useRef({ universe, sdYields });
-  latest.current = { universe, sdYields };
+  const latest = useRef({ universe, sdYields, sdDividends, rows });
+  latest.current = { universe, sdYields, sdDividends, rows };
 
-  /** The funds to read from: the universe, less any Stock Doctor's export
-   *  does not list (when the export is here to say). */
+  /** The funds to read pages for: the universe, less any Stock Doctor's
+   *  export does not list (when the export is here to say). Since 16 Dec 2026
+   *  also less every fund the export's dividend columns already rebuild, and
+   *  any the last ranking run found under three years old — the income check
+   *  cannot assess those, so reading them would spend Stock Doctor's limit for
+   *  nothing. With an export from an older bookmark, which has no dividend
+   *  columns, every listed fund is read as before. */
   const readable = useCallback((): string[] => {
-    const { universe: u, sdYields: y } = latest.current;
-    return u.map((e) => e.code).filter((c) => y.size === 0 || y.has(c));
+    const { universe: u, sdYields: y, sdDividends: dv, rows: rs } = latest.current;
+    const young = new Set(rs.filter((r) => !r.error && r.perf?.r3y == null).map((r) => r.code));
+    return u.map((e) => e.code).filter((c) =>
+      (y.size === 0 || y.has(c)) &&
+      (dv.size === 0 || (!exportYears(dv.get(c)) && !young.has(c))));
   }, []);
 
   /** The funds still to read, in order: never read (highest yield first), then
@@ -905,12 +952,23 @@ export default function Page() {
     setTimeout(() => { void runRef.current(false); }, 800);
   }, [sdLoaded, dist, pending]);
 
-  // For the status line: how many of the readable funds have been read.
-  const { readCount, readableCount } = useMemo(() => {
-    const codes = universe.map((e) => e.code).filter((c) => sdYields.size === 0 || sdYields.has(c));
+  // For the status line: where the income check's figures come from. Before
+  // 16 Dec 2026 every fund was a page read; now the export covers most, and
+  // pages are read only for funds it cannot rebuild (see `readable`).
+  const { readCount, readableCount, exportCount, pageOnlyCount } = useMemo(() => {
+    const listed = universe.map((e) => e.code).filter((c) => sdYields.size === 0 || sdYields.has(c));
     const at = dist?.at ?? {};
-    return { readCount: codes.filter((c) => at[c]).length, readableCount: codes.length };
-  }, [universe, sdYields, dist]);
+    const fromExport = listed.filter((c) => exportYears(sdDividends.get(c)));
+    const young = new Set(rows.filter((r) => !r.error && r.perf?.r3y == null).map((r) => r.code));
+    const needPages = sdDividends.size === 0 ? listed
+      : listed.filter((c) => !exportYears(sdDividends.get(c)) && !young.has(c));
+    return {
+      readCount: needPages.filter((c) => at[c]).length,
+      readableCount: needPages.length,
+      exportCount: fromExport.length,
+      pageOnlyCount: needPages.filter((c) => dist?.data[c]).length,
+    };
+  }, [universe, sdYields, sdDividends, dist, rows]);
 
   // Restore the last run from localStorage on mount.
   useEffect(() => {
@@ -1211,15 +1269,37 @@ export default function Page() {
               Yahoo double-counts some funds&rsquo; June distributions.
             </span>
           )}{" "}
-          Distribution history:{" "}
-          {dist ? (
+          Income check:{" "}
+          {sdDividends.size > 0 && sdMarket ? (
             <>
-              {readCount} of {readableCount} funds read from Stock Doctor (latest {fmtDay(dist.readAt)}).
-              {nextAt && !distBusy && <> Next batch of {DIST_BATCH} at {fmtTime(nextAt)}.</>}
+              {exportCount} funds from Stock Doctor&rsquo;s export of {fmtDay(sdMarket.loadedAt)}
+              {readableCount > 0 ? (
+                <>
+                  ; {readableCount} it cannot rebuild need their distribution page read
+                  ({readCount} done{pageOnlyCount < readCount ? `, ${readCount - pageOnlyCount} with no table` : ""}).
+                </>
+              ) : <>.</>}
+              {nextAt && !distBusy && readCount < readableCount && <> Next batch of {DIST_BATCH} at {fmtTime(nextAt)}.</>}
             </>
           ) : (
-            <>not read from Stock Doctor yet, so the income check is not assessed.</>
+            <>
+              {sdMarket && (
+                <span className="text-amber-700">
+                  Your QAV bookmark is from before 16 Dec 2026, so its export has no dividend figures —
+                  drag it again from the scorecard page, and one click covers most funds.{" "}
+                </span>
+              )}
+              {dist ? (
+                <>
+                  {readCount} of {readableCount} funds&rsquo; distribution pages read (latest {fmtDay(dist.readAt)}).
+                  {nextAt && !distBusy && <> Next batch of {DIST_BATCH} at {fmtTime(nextAt)}.</>}
+                </>
+              ) : (
+                <>not read from Stock Doctor yet, so it is not assessed.</>
+              )}
+            </>
           )}{" "}
+          {readableCount > 0 && (
           <button
             type="button"
             onClick={() => { void readDistributions(true); }}
@@ -1229,6 +1309,7 @@ export default function Page() {
           >
             {distBusy ? "reading…" : "Refresh from Stock Doctor"}
           </button>
+          )}
         </p>
         {distMsg && <p className="mt-1 text-gray-700">{distMsg}</p>}
       </div>

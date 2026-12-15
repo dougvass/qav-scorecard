@@ -152,3 +152,79 @@ export function yearlyYields(
   };
   return [year(0), year(1), year(2)];
 }
+
+// ── From the whole-market export (added 2026-12-16) ─────────────────────────
+//
+// Reading every fund's distribution page costs one Stock Doctor request each,
+// and Stock Doctor allows about 150 in ten minutes, so a full read took hours
+// of 40-fund batches. Doug, 16 Dec 2026, on finding the export carries enough
+// to rebuild three years in ONE request: "Yes, build it".
+//
+// Stock Doctor's export has no past-year DPS columns, but it has today's DPS
+// and its growth over one and two years, and those give all three years:
+//   - "DPS (c)" is the last twelve months' ordinary distributions, specials
+//     left out ("Special DPS" is separate) — the same as the page reads:
+//     MICH 40.66c, AFI 33.25c to the cent.
+//   - "DPS Gth 1yr (%)" is this year on last year, so last year = DPS / (1+g1).
+//   - "DPS Gth 2yr (%)" is a PER-YEAR compound rate over two years, so the
+//     year before = DPS / (1+g2)^2. Found by matching the page reads to the
+//     cent: MICH 40.66 / 1.8746^2 = 11.57c, the 11.57c its page shows; AFI,
+//     MAET, MCGG, GLOB, NNUK and AGX1 the same.
+// Against 249 funds already page-read (16 Dec 2026) the income check came out
+// the same for all 178 that both could assess; 8 pass either way.
+//
+// Where the two disagree on a year it is a matter of definition, not a fault:
+//   - Stock Doctor counts a distribution once it is DECLARED; the page reads
+//     count it once its ex-date has passed. ARG: 48.5c against 38.5c, the
+//     difference a 10c interim going ex on 8 Jan 2027.
+//   - Stock Doctor's DPS assumes a payment frequency, and for a few funds it
+//     is wrong. SPY pays quarterly; Stock Doctor adds only its last two
+//     payments (229.08 + 229.82 = 458.9c) against the 911c the four come to.
+//   - Monthly and quarterly payers whose payment falls either side of a year
+//     boundary.
+// The export is used wherever it can rebuild the three years, because it is
+// fresh at every bookmark click and the same for every fund; the distribution
+// pages are read only for the funds it cannot cover.
+
+/** A fund's dividend columns from the whole-market export. Null: blank. */
+export interface ExportDividends {
+  dps: number | null;
+  special: number | null;
+  g1: number | null;
+  g2: number | null;
+}
+
+/** The export's headers for those columns, as Stock Doctor writes them. */
+export const EXPORT_DIVIDEND_COLUMNS = {
+  dps: "DPS (c)",
+  special: "Special DPS (¢)",
+  g1: "DPS Gth 1yr (%)",
+  g2: "DPS Gth 2yr (%)",
+} as const;
+
+/**
+ * The last three years' ordinary distributions in cents — [this year, last
+ * year, the year before] — rebuilt from the export. Null when they cannot be:
+ * a blank DPS or growth (Stock Doctor leaves growth blank when there is no
+ * earlier year to grow from, or it was zero), or a growth of -100% (nothing
+ * paid now, so the earlier years cannot be worked back).
+ */
+export function exportYears(d: ExportDividends | undefined): [number, number, number] | null {
+  if (!d || d.dps == null || d.g1 == null || d.g2 == null) return null;
+  const f1 = 1 + d.g1 / 100, f2 = 1 + d.g2 / 100;
+  if (!(f1 > 0) || !(f2 > 0)) return null;
+  return [d.dps, d.dps / f1, d.dps / (f2 * f2)];
+}
+
+/** Each year's cents over the unit price then, in percent; null where the
+ *  price is missing. The counterpart of `yearlyYields` for `exportYears`. */
+export function yieldsFromCents(
+  cents: [number, number, number],
+  prices: [number | null, number | null, number | null],
+): [number | null, number | null, number | null] {
+  const y = (k: 0 | 1 | 2): number | null => {
+    const p = prices[k];
+    return p == null || !(p > 0) ? null : (cents[k] / 100 / p) * 100;
+  };
+  return [y(0), y(1), y(2)];
+}
