@@ -39,6 +39,9 @@ import { monthOf } from "@/lib/exchange-months";
 import { COMMODITY_SYMBOLS, EMBEDDED_MONTHLY, PINK_SHEET_SERIES } from "@/lib/commodities";
 
 export const dynamic = "force-dynamic";
+// A stale copy from the World Bank is retried, and a forced fresh copy from
+// their origin has taken 6 to 11 seconds (16 Dec 2026), so allow the time.
+export const maxDuration = 60;
 
 const CMO_PAGE = "https://www.worldbank.org/en/research/commodity-markets";
 const CMO_FALLBACK =
@@ -49,7 +52,7 @@ const UA = { "User-Agent": "Mozilla/5.0 (compatible; qav-scorecard/1.0)" };
 /** Follow the CMO page to the current monthly workbook; fall back to the pin. */
 async function cmoUrl(): Promise<string> {
   try {
-    const res = await fetch(CMO_PAGE, { headers: UA, signal: AbortSignal.timeout(9_000) });
+    const res = await fetch(CMO_PAGE, { headers: UA, signal: AbortSignal.timeout(6_000), cache: "no-store" });
     if (res.ok) {
       const html = await res.text();
       const m = html.match(/https:\/\/[^"'\s]*CMO-Historical-Data-Monthly\.xlsx/);
@@ -80,9 +83,53 @@ function num(v: unknown): number | null {
 
 interface Pink { asOf: string | null; url: string; series: Record<string, V3Bar[]> }
 
+/**
+ * The newest month the Pink Sheet should hold today, "2026-11".
+ *
+ * The World Bank publishes it on the second or third business day of each
+ * month: the December 2026 edition, with November's prices, went up on 2 Dec.
+ * So from the 6th, a file that stops two months back is a stale copy, not a
+ * late release; before the 6th, last month's file is still allowed.
+ */
+function expectedMonth(now = new Date()): string {
+  const back = now.getUTCDate() >= 6 ? 1 : 2;
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+/**
+ * The Pink Sheet, retried when the copy served is behind.
+ *
+ * FOUND 16 Dec 2026: the scorecard showed October's prices two weeks after the
+ * December edition (with November's) was published. The file's address is the
+ * same for every monthly release, and the World Bank's cache servers kept
+ * handing out the old copy to some requests: one run got October, the five
+ * after it got November, and the October answer was then cached here for 12
+ * hours. So: try the address twice more if the month is behind (another cache
+ * server may answer), then once with a query string, which their cache cannot
+ * answer and their origin must (slow, and it times out at times), and keep the
+ * newest. A result still behind after that is cached briefly (see GET).
+ */
 async function pinkSheet(): Promise<Pink | null> {
   const url = await cmoUrl();
-  const res = await fetch(url, { headers: UA, signal: AbortSignal.timeout(25_000) });
+  const want = expectedMonth();
+  const attempts: [string, number][] = [
+    [url, 10_000],
+    [url, 10_000],
+    [`${url}${url.includes("?") ? "&" : "?"}fresh=${Date.now()}`, 20_000],
+  ];
+  let best: Pink | null = null;
+  for (const [u, timeout] of attempts) {
+    let got: Pink | null = null;
+    try { got = await readPink(u, timeout); } catch { got = null; }
+    if (got && (!best || (got.asOf ?? "") > (best.asOf ?? ""))) best = { ...got, url };
+    if (best?.asOf && best.asOf >= want) break;
+  }
+  return best;
+}
+
+async function readPink(url: string, timeout: number): Promise<Pink | null> {
+  const res = await fetch(url, { headers: UA, signal: AbortSignal.timeout(timeout), cache: "no-store" });
   if (!res.ok) return null;
   const wb = XLSX.read(new Uint8Array(await res.arrayBuffer()), { type: "array" });
   const ws = wb.Sheets["Monthly Prices"];
@@ -201,11 +248,18 @@ async function livePrice(symbol: string): Promise<number | null> {
 }
 
 export async function GET() {
-  const headers = {
-    "Cache-Control": "public, s-maxage=43200, stale-while-revalidate=172800",
-  };
   let pink: Pink | null = null;
   try { pink = await pinkSheet(); } catch { pink = null; }
+  // A current answer is cached for six hours. One still behind the month that
+  // should exist (or no Pink Sheet at all) for five minutes only, so the next
+  // request tries the World Bank again rather than serving it for half a day.
+  const expected = expectedMonth();
+  const behind = !pink?.asOf || pink.asOf < expected;
+  const headers = {
+    "Cache-Control": behind
+      ? "public, s-maxage=300, stale-while-revalidate=300"
+      : "public, s-maxage=21600, stale-while-revalidate=86400",
+  };
 
   const out: Record<string, unknown> = {};
   const keys = Object.keys(PINK_SHEET_SERIES)
@@ -256,6 +310,8 @@ export async function GET() {
 
   return NextResponse.json({
     asOf: pink?.asOf ?? null,
+    expected,
+    behind,
     source: pink ? pink.url : "Pink Sheet unavailable — fell back per commodity",
     commodities: out,
   }, { headers });
