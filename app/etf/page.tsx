@@ -801,13 +801,15 @@ export default function Page() {
   /** The funds to read pages for: the universe, less any Stock Doctor's
    *  export does not list (when the export is here to say). Since 16 Dec 2026
    *  also less every fund the export's dividend columns already rebuild, and
-   *  any the last ranking run found under three years old — the income check
-   *  cannot assess those, so reading them would spend Stock Doctor's limit for
-   *  nothing. With an export from an older bookmark, which has no dividend
+   *  any the last ranking run found under three years old or could not score
+   *  (35 on 15 Dec 2026, all "insufficient data": Yahoo has too little history)
+   *  — the income check cannot assess those, so reading them would spend Stock
+   *  Doctor's limit for nothing, and again every week. Once a run scores one,
+   *  it becomes readable. With an export from an older bookmark, which has no dividend
    *  columns, every listed fund is read as before. */
   const readable = useCallback((): string[] => {
     const { universe: u, sdYields: y, sdDividends: dv, rows: rs } = latest.current;
-    const young = new Set(rs.filter((r) => !r.error && r.perf?.r3y == null).map((r) => r.code));
+    const young = new Set(rs.filter((r) => !!r.error || r.perf?.r3y == null).map((r) => r.code));
     return u.map((e) => e.code).filter((c) =>
       (y.size === 0 || y.has(c)) &&
       (dv.size === 0 || (!exportYears(dv.get(c)) && !young.has(c))));
@@ -959,7 +961,7 @@ export default function Page() {
     const listed = universe.map((e) => e.code).filter((c) => sdYields.size === 0 || sdYields.has(c));
     const at = dist?.at ?? {};
     const fromExport = listed.filter((c) => exportYears(sdDividends.get(c)));
-    const young = new Set(rows.filter((r) => !r.error && r.perf?.r3y == null).map((r) => r.code));
+    const young = new Set(rows.filter((r) => !!r.error || r.perf?.r3y == null).map((r) => r.code));
     const needPages = sdDividends.size === 0 ? listed
       : listed.filter((c) => !exportYears(sdDividends.get(c)) && !young.has(c));
     return {
