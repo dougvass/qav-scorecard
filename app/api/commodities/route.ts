@@ -255,10 +255,13 @@ export async function GET() {
   // request tries the World Bank again rather than serving it for half a day.
   const expected = expectedMonth();
   const behind = !pink?.asOf || pink.asOf < expected;
+  // `max-age=0, must-revalidate` is for the browser: Vercel keeps s-maxage for
+  // its own cache and strips it from what the browser sees, and a bare
+  // "public" let the browser hold an old answer (see app/api/cash-rate).
   const headers = {
     "Cache-Control": behind
-      ? "public, s-maxage=300, stale-while-revalidate=300"
-      : "public, s-maxage=21600, stale-while-revalidate=86400",
+      ? "public, max-age=0, must-revalidate, s-maxage=300, stale-while-revalidate=300"
+      : "public, max-age=0, must-revalidate, s-maxage=21600, stale-while-revalidate=86400",
   };
 
   const out: Record<string, unknown> = {};
