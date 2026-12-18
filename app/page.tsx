@@ -1055,6 +1055,8 @@ export default function HomePage() {
   // Rate inputs
   const [cashRate, setCashRate] = useState(DEFAULT_CASH_RATE);
   /** What the RBA currently publishes, for the label and the reset button. */
+  /** S&P/ASX index membership for the Index column (effect further down). */
+  const [indexMembership, setIndexMembership] = useState<IndexMembership | null>(null);
   const [cashRateLive, setCashRateLive] =
     useState<{ rate: number; since: string | null; stale: boolean } | null>(null);
   /** Set once the user types a rate, so the live value never stomps theirs. */
@@ -2427,7 +2429,6 @@ export default function HomePage() {
   // S&P/ASX index membership for the Index column. The browser's last copy
   // shows at once; the route (index-fund holdings, edge-cached six hours, or
   // its committed snapshot) replaces it. Public data, not synced.
-  const [indexMembership, setIndexMembership] = useState<IndexMembership | null>(null);
   useEffect(() => {
     let cancelled = false;
     const kept = loadIndexMembership();
