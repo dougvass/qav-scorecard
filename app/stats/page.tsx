@@ -142,7 +142,7 @@ function RebalanceSection() {
   );
 }
 
-const PW = 520, PH = 220, PL = 40, PR = 64, PT = 22, PB = 26;
+const PW = 560, PH = 220, PL = 40, PR = 104, PT = 22, PB = 26;
 const Y_LO = -14, Y_HI = 14;
 
 function PathPanel({ ix }: { ix: IndexStudy }) {
@@ -330,17 +330,17 @@ const MW = 760, ML = 190, MR = 24, Q_MAX = 35;
 function MomentsChart({ sum }: { sum: ReturnType<typeof summarise> }) {
   const x = (v: number) => ML + (Math.min(Math.max(v, 0), Q_MAX) / Q_MAX) * (MW - ML - MR);
   const rows = sum.filter((m) => m.n > 0);
-  const H = 40 + rows.length * 58 + 30;
+  const H = 40 + rows.length * 58 + 48;
   return (
     <svg viewBox={`0 0 ${MW} ${H}`} width="100%" role="img" className="block"
       aria-label={`QAV score at each moment. Medians: ${rows.map((m) => `${MOMENT_LABEL[m.type]} ${m.median.toFixed(1)}`).join(", ")}`}>
       {[0, 5, 10, 15, 20, 25, 30, 35].map((t) => (
         <g key={t}>
-          <line x1={x(t)} x2={x(t)} y1={16} y2={H - 30} stroke={GRID} />
-          <text x={x(t)} y={H - 14} fontSize="11" fill={MUTED} textAnchor="middle">{t}{t === Q_MAX ? "+" : ""}</text>
+          <line x1={x(t)} x2={x(t)} y1={16} y2={H - 48} stroke={GRID} />
+          <text x={x(t)} y={H - 30} fontSize="11" fill={MUTED} textAnchor="middle">{t}{t === Q_MAX ? "+" : ""}</text>
         </g>
       ))}
-      <line x1={x(BUY_QAV)} x2={x(BUY_QAV)} y1={6} y2={H - 30} stroke={ADD_TEXT} strokeWidth="1.5" strokeDasharray="4 3" />
+      <line x1={x(BUY_QAV)} x2={x(BUY_QAV)} y1={6} y2={H - 48} stroke={ADD_TEXT} strokeWidth="1.5" strokeDasharray="4 3" />
       <text x={x(BUY_QAV) + 4} y={13} fontSize="11" fill={ADD_TEXT}>Buy list starts</text>
       {rows.map((m, i) => {
         const y = 46 + i * 58;
@@ -356,7 +356,7 @@ function MomentsChart({ sum }: { sum: ReturnType<typeof summarise> }) {
           </g>
         );
       })}
-      <text x={ML} y={H - 1} fontSize="11" fill={MUTED}>QAV · bar = middle half of cases, line = 10th to 90th percentile, tick = median</text>
+      <text x={ML} y={H - 6} fontSize="11" fill={MUTED}>QAV · bar = middle half of cases, line = 10th to 90th percentile, tick = median</text>
     </svg>
   );
 }
@@ -397,7 +397,7 @@ function StockSection({ history }: { history: HistorySeries }) {
 
   return (
     <Card eyebrow="One stock" title={code ? `${code} · QAV score against share price` : "QAV score against share price"}
-      aside="Every scorecard run. Dashed lines mark the four moments.">
+      aside="Every scorecard run, with the four moments marked">
       <div className="mt-4 flex flex-wrap items-end gap-3">
         <label className="flex flex-col gap-1 text-xs text-gray-500">
           Stock code
@@ -477,14 +477,6 @@ function StockChart({ pts, moments }: { pts: ReturnType<typeof usablePoints>; mo
   { const s = new Date(t0); s.setDate(1); s.setMonth(s.getMonth() + 1);
     for (; s.getTime() <= t1; s.setMonth(s.getMonth() + 1)) months.push(`${s.getFullYear()}-${String(s.getMonth() + 1).padStart(2, "0")}-01`); }
 
-  // stagger moment labels onto two rows when they crowd
-  const lastX = [-999, -999];
-  const labels = moments.map((m) => {
-    const mx = x(m.d), row = mx - lastX[0] > 110 ? 0 : mx - lastX[1] > 110 ? 1 : 0;
-    lastX[row] = mx;
-    return { m, mx, row };
-  });
-
   function move(e: React.MouseEvent<SVGRectElement>) {
     const r = e.currentTarget.getBoundingClientRect();
     const fx = SL + ((e.clientX - r.left) / r.width) * (SW - SL - SR);
@@ -503,28 +495,34 @@ function StockChart({ pts, moments }: { pts: ReturnType<typeof usablePoints>; mo
           <text x={(x(a) + x(b)) / 2} y={(P_TOP + Q_TOP + Q_H) / 2} fontSize="11" fill={MUTED} textAnchor="middle">no runs</text>
         </g>
       ))}
-      <text x={SL} y={P_TOP - 12} fontSize="12" fontWeight="600" fill={INK}>Share price</text>
+      <text x={SL} y={P_TOP - 10} fontSize="12" fontWeight="600" fill={INK}>Share price</text>
       {ticks(pLo, pHi).map((v) => (
         <g key={v}><line x1={SL} x2={SW - SR} y1={yP(v)} y2={yP(v)} stroke={GRID} />
           <text x={SL - 8} y={yP(v) + 4} fontSize="11" fill={MUTED} textAnchor="end">{money(v)}</text></g>
       ))}
       <text x={SL} y={Q_TOP - 12} fontSize="12" fontWeight="600" fill={INK}>QAV score</text>
       <rect x={SL} y={yQ(qHi)} width={SW - SL - SR} height={yQ(BUY_QAV) - yQ(qHi)} fill={ADD} fillOpacity="0.07" />
-      <text x={SW - SR - 4} y={yQ(BUY_QAV) - 6} fontSize="11" fill={ADD_TEXT} textAnchor="end">Buy list (QAV {BUY_QAV}+)</text>
+      <text x={SL + 6} y={yQ(qHi) + 14} fontSize="11" fill={ADD_TEXT}>Buy list (QAV {BUY_QAV}+)</text>
       {ticks(qLo, qHi).map((v) => (
         <g key={v}><line x1={SL} x2={SW - SR} y1={yQ(v)} y2={yQ(v)} stroke={GRID} />
           <text x={SL - 8} y={yQ(v) + 4} fontSize="11" fill={MUTED} textAnchor="end">{v}</text></g>
       ))}
       <path d={line(yP, prices)} fill="none" stroke={INK} strokeWidth="2" strokeLinejoin="round" />
       <path d={line(yQ, qavs)} fill="none" stroke={ADD} strokeWidth="2" strokeLinejoin="round" />
-      {labels.map(({ m, mx, row }, i) => (
-        <g key={i}>
-          <line x1={mx} x2={mx} y1={P_TOP - 4} y2={Q_TOP + Q_H} stroke={MOMENT_COLOR[m.type]} strokeDasharray="3 3" strokeOpacity="0.7" />
-          <circle cx={mx} cy={yP(m.price)} r="5" fill="#fff" stroke={MOMENT_COLOR[m.type]} strokeWidth="2" />
-          <circle cx={mx} cy={yQ(m.qav)} r="5" fill="#fff" stroke={MOMENT_COLOR[m.type]} strokeWidth="2" />
-          <text x={mx + 4} y={row ? 14 : 28} fontSize="11" fontWeight="600" fill={MOMENT_COLOR[m.type]}>
-            {MOMENT_LABEL[m.type].replace(" (QAV 10+)", "")}
-          </text>
+      {moments.map((m, i) => {
+        const mx = x(m.d), c = MOMENT_COLOR[m.type], fill = m.type === "peak" ? c : "#fff";
+        return (
+          <g key={i}>
+            <line x1={mx} x2={mx} y1={P_TOP} y2={Q_TOP + Q_H} stroke={c} strokeDasharray="3 3" strokeOpacity="0.6" />
+            <circle cx={mx} cy={yP(m.price)} r="5" fill={fill} stroke={c} strokeWidth="2" />
+            <circle cx={mx} cy={yQ(m.qav)} r="5" fill={fill} stroke={c} strokeWidth="2" />
+          </g>
+        );
+      })}
+      {(["buy", "peak", "pullback", "sell"] as MomentType[]).map((k, i) => (
+        <g key={k} transform={`translate(${SL + 120 + i * 190},${14})`}>
+          <circle cx="6" cy="0" r="5" fill={k === "peak" ? MOMENT_COLOR[k] : "#fff"} stroke={MOMENT_COLOR[k]} strokeWidth="2" />
+          <text x="16" y="4" fontSize="12" fill={INK}>{MOMENT_LABEL[k].replace(" (QAV 10+)", "")}</text>
         </g>
       ))}
       {months.map((d) => (
