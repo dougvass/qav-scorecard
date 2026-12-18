@@ -21,6 +21,7 @@
 import { ScoredStock, SCORE_COL_META } from "./types";
 import { isJosephineDip, StoredSentiments } from "./sentiment-storage";
 import { RedFlagEntry, redFlagSummary } from "./redflags";
+import { IndexMembership, tierOf, pendingFor, pendingText } from "./index-membership";
 
 export interface ExportInput {
   buyList: ScoredStock[];
@@ -35,6 +36,8 @@ export interface ExportInput {
   cashRate: number;
   iv1Rate: number;
   borrowingRate: number;
+  /** S&P/ASX index membership; null if it had not loaded. */
+  indexMembership?: IndexMembership | null;
 }
 
 type Cell = string | number | null;
@@ -103,6 +106,14 @@ const COLUMNS: Column[] = [
   { header: "1Y total return", width: 13, format: "0.0%", value: (s) => pct(extra(s, "_tr1y")) },
   { header: "3Y total return", width: 13, format: "0.0%", value: (s) => pct(extra(s, "_tr3y")) },
   { header: "5Y total return", width: 13, format: "0.0%", value: (s) => pct(extra(s, "_tr5y")) },
+  // Narrowest S&P/ASX index ("ASX 20" is also in the 50/100/200/300); empty
+  // when the membership had not loaded, "None" when outside the ASX 300.
+  { header: "Index", width: 9, value: (s, _r, x) => {
+    if (!x.indexMembership) return "";
+    const t = tierOf(x.indexMembership, s.Code);
+    return t === null ? "None" : `ASX ${t}`;
+  } },
+  { header: "Index change", width: 24, value: (s, _r, x) => pendingFor(x.indexMembership ?? null, s.Code).map(pendingText).join("; ") },
   { header: "Last period", width: 12, value: (s) => String(extra(s, "_lastPeriod") ?? "").slice(0, 10) },
   // Numbers older than six months put a stock on hold until it reports.
   { header: "On hold (old numbers)", width: 11, value: (s) => (extra(s, "_staleData") ? "Yes" : "") },
@@ -167,6 +178,9 @@ export async function exportScorecard(x: ExportInput): Promise<string> {
     ["Quality", "Score total divided by the number of scores counted."],
     ["Score columns", "One per test. An empty cell means the test was not assessed for that stock, which is different from a score of 0."],
     ["Total returns", "Price change plus dividends reinvested. Franking credits are not included."],
+    ["Index", x.indexMembership
+      ? `Narrowest S&P/ASX index (20, 50, 100, 200, 300), from the index funds' holdings of ${x.indexMembership.asOf}. "Index change" is an announced rebalance change not yet in effect.`
+      : "Index membership had not loaded when this was exported."],
     [],
     ...SCORE_COL_META.map((m): Cell[] => [`${m.label} score`, m.description]),
   ];

@@ -123,6 +123,7 @@ import {
   Download,
 } from "lucide-react";
 import { exportScorecard } from "@/lib/export-xlsx";
+import { IndexMembership, loadIndexMembership, saveIndexMembership } from "@/lib/index-membership";
 
 /**
  * The 3PTL engine for STOCKS: the sequential walk built from Doug's own chart
@@ -2387,13 +2388,14 @@ export default function HomePage() {
         buyList, all: allStocks, held: ownedCodes, redFlags: redFlagView,
         csvName: fileName, csvLoadedAt: csvMeta?.loadedAt ?? null,
         cashRate, iv1Rate, borrowingRate, overrides: sentimentOverrides,
+        indexMembership,
       });
     } catch (e) {
       setError(e instanceof Error ? `Excel export: ${e.message}` : "The Excel export failed.");
     } finally {
       setExporting(false);
     }
-  }, [allStocks, buyList, ownedCodes, redFlagView, fileName, csvMeta, cashRate, iv1Rate, borrowingRate, sentimentOverrides]);
+  }, [allStocks, buyList, ownedCodes, redFlagView, fileName, csvMeta, cashRate, iv1Rate, borrowingRate, sentimentOverrides, indexMembership]);
 
   /** Set or clear a manual 3PTL sentiment override for one stock. */
   const saveSentimentOverride = useCallback((code: string, value: SentimentOverride | null) => {
@@ -2420,6 +2422,29 @@ export default function HomePage() {
     setBuybackCount(activeCodes.length);
     setBuybackLoaded(true);
     setShowBuybackPanel(false);
+  }, []);
+
+  // S&P/ASX index membership for the Index column. The browser's last copy
+  // shows at once; the route (index-fund holdings, edge-cached six hours, or
+  // its committed snapshot) replaces it. Public data, not synced.
+  const [indexMembership, setIndexMembership] = useState<IndexMembership | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const kept = loadIndexMembership();
+    if (kept) setIndexMembership(kept);
+    (async () => {
+      try {
+        const res = await fetch("/api/index-membership");
+        if (!res.ok) return;
+        const d = await res.json() as IndexMembership;
+        if (cancelled || !d || typeof d.members !== "object" || typeof d.asOf !== "string") return;
+        // Never step back to an older list than the one already kept.
+        if (kept && kept.asOf > d.asOf) return;
+        setIndexMembership(d);
+        saveIndexMembership(d);
+      } catch { /* keep the stored copy */ }
+    })();
+    return () => { cancelled = true; };
   }, []);
 
   // Live RBA cash rate. Runs once on mount; the route is edge-cached for six
@@ -3587,6 +3612,7 @@ export default function HomePage() {
               sentimentOverrides={sentimentOverrides}
               onSentimentOverride={saveSentimentOverride}
               history={history}
+              indexMembership={indexMembership}
             />
             )}
 

@@ -12,6 +12,9 @@ import { RedFlagEntry, hasRedFlag, redFlagSummary } from "@/lib/redflags";
 import { ReportingStatus } from "@/lib/reporting";
 import { HistorySeries } from "@/lib/history-storage";
 import { QavSparkline } from "@/components/qav-sparkline";
+import {
+  IndexMembership, IndexTier, INDEX_TIERS, tierOf, pendingFor, pendingText, tierRank, shortDate,
+} from "@/lib/index-membership";
 
 interface StockTableProps {
   stocks: ScoredStock[];
@@ -34,9 +37,11 @@ interface StockTableProps {
   redFlags?: Record<string, RedFlagEntry>;
   /** Where each stock on the reporting-season hold is in its reporting cycle. */
   reporting?: Record<string, ReportingStatus>;
+  /** S&P/ASX index membership (lib/index-membership.ts); null until loaded. */
+  indexMembership?: IndexMembership | null;
 }
 
-type SortKey = "QAV" | "Quality" | "PCF" | "Code" | keyof ScoreColumns | "adt" | "yield" | "tr1y" | "tr3y" | "tr5y";
+type SortKey = "QAV" | "Quality" | "PCF" | "Code" | keyof ScoreColumns | "adt" | "yield" | "tr1y" | "tr3y" | "tr5y" | "index";
 
 /** The Code column, held at the left edge when the table scrolls sideways. The
  *  edge line is an inset shadow, not a border: the table collapses its borders,
@@ -59,6 +64,41 @@ function TotalReturnCell({ value }: { value: number | null }) {
   );
 }
 type SortDir = "asc" | "desc";
+
+/** Index filter: any, IN a given index (an ASX 20 stock is in the ASX 200),
+ *  outside all five, or in the latest rebalance. */
+type IndexFilter = "any" | IndexTier | "none" | "changing";
+
+const TIER_STYLE: Record<IndexTier, string> = {
+  20: "bg-indigo-100 text-indigo-800",
+  50: "bg-indigo-50 text-indigo-700",
+  100: "bg-sky-50 text-sky-700",
+  200: "bg-slate-100 text-slate-700",
+  300: "bg-gray-50 text-gray-500",
+};
+
+/** The narrowest S&P/ASX index a stock is in, plus any announced change. */
+function IndexCell({ m, code }: { m: IndexMembership | null | undefined; code: string }) {
+  if (!m) return <span className="text-xs text-gray-300">…</span>;
+  const t = tierOf(m, code);
+  const pend = pendingFor(m, code);
+  return (
+    <span className="inline-flex flex-col items-center gap-0.5 whitespace-nowrap">
+      {t === null
+        ? <span className="text-xs text-gray-300" title={`Not in the S&P/ASX 300 (holdings of ${shortDate(m.asOf)})`}>—</span>
+        : <span className={`text-[11px] font-semibold px-1.5 py-0.5 rounded ${TIER_STYLE[t]}`} title={`S&P/ASX ${t}, and every wider index (holdings of ${shortDate(m.asOf)})`}>ASX {t}</span>}
+      {pend.map((p) => (
+        <span
+          key={`${p.index}${p.action}`}
+          className={`text-[10px] font-medium px-1 rounded border ${p.action === "ADD" ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-red-50 text-red-700 border-red-200"}`}
+          title={`Announced by S&P on ${shortDate(p.announced)}, effective ${shortDate(p.effective)}. The study: ASX 200 additions lag the index by ~2% over the three months after; removals lag by ~5% from announcement to three months on.`}
+        >
+          {p.action === "ADD" ? "→ " : "← "}{pendingText(p)}
+        </span>
+      ))}
+    </span>
+  );
+}
 
 const SENTIMENT_COLORS: Record<string, string> = {
   positive: "bg-emerald-100 text-emerald-800",
@@ -324,7 +364,7 @@ export function CodeMarkers({
   );
 }
 
-export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSentiment, borrowingRate, phase2Loaded, sentimentOverrides, onSentimentOverride, history, ownedCodes, redFlags, reporting }: StockTableProps) {
+export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSentiment, borrowingRate, phase2Loaded, sentimentOverrides, onSentimentOverride, history, ownedCodes, redFlags, reporting, indexMembership }: StockTableProps) {
   const [sortKey, setSortKey] = useState<SortKey>("QAV");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [expandedCode, setExpandedCode] = useState<string | null>(null);
@@ -332,6 +372,7 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
   /** Dividend filter: any / pays a dividend at all / yield above a floor. */
   const [minYield, setMinYield] = useState<number | "any">("any");
   const [search, setSearch] = useState("");
+  const [indexFilter, setIndexFilter] = useState<IndexFilter>("any");
 
   function toggleSort(key: SortKey) {
     if (key === sortKey) {
@@ -362,6 +403,14 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
         return k !== null && filterSentiment.indexOf(k) >= 0;
       });
     }
+    if (indexFilter !== "any" && indexMembership) {
+      result = result.filter((s) => {
+        const t = tierOf(indexMembership, s.Code);
+        if (indexFilter === "none") return t === null;
+        if (indexFilter === "changing") return pendingFor(indexMembership, s.Code).length > 0;
+        return t !== null && t <= indexFilter; // in the ASX 200 includes the ASX 20
+      });
+    }
     if (search.trim()) {
       const q = search.trim().toUpperCase();
       result = result.filter(
@@ -369,7 +418,7 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
       );
     }
     return result;
-  }, [stocks, minAdt, minYield, filterSentiment, search]);
+  }, [stocks, minAdt, minYield, filterSentiment, search, indexFilter, indexMembership]);
 
   const sorted = useMemo(() => {
     return [...filtered].sort((a, b) => {
@@ -383,6 +432,10 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
       } else if (sortKey === "adt") {
         av = a["Avg Trade 3M ($000)"] ?? -Infinity;
         bv = b["Avg Trade 3M ($000)"] ?? -Infinity;
+      } else if (sortKey === "index") {
+        // ASX 20 first when descending; ties by market cap, biggest first.
+        av = tierRank(tierOf(indexMembership ?? null, a.Code)) * 1e9 + Math.min(a["Market Cap ($M)"] ?? 0, 9e8);
+        bv = tierRank(tierOf(indexMembership ?? null, b.Code)) * 1e9 + Math.min(b["Market Cap ($M)"] ?? 0, 9e8);
       } else if (sortKey === "tr1y" || sortKey === "tr3y" || sortKey === "tr5y") {
         av = totalReturnOf(a, sortKey) ?? -Infinity;
         bv = totalReturnOf(b, sortKey) ?? -Infinity;
@@ -399,7 +452,7 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
         ? (av as number) - (bv as number)
         : (bv as number) - (av as number);
     });
-  }, [filtered, sortKey, sortDir]);
+  }, [filtered, sortKey, sortDir, indexMembership]);
 
   const Th = ({
     label,
@@ -459,6 +512,28 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
             <option value="2">Yield ≥ 2%</option>
             <option value="4">Yield ≥ 4%</option>
             <option value="6">Yield ≥ 6%</option>
+          </select>
+        </div>
+        <div className="flex items-center gap-2">
+          <label
+            className="text-sm font-medium text-gray-600"
+            title={indexMembership ? `S&P/ASX index, from index-fund holdings of ${shortDate(indexMembership.asOf)}${indexMembership.mode === "snapshot" ? " (saved copy)" : ""}` : "S&P/ASX index membership is loading"}
+          >
+            Index
+          </label>
+          <select
+            value={String(indexFilter)}
+            onChange={(e) => {
+              const v = e.target.value;
+              setIndexFilter(v === "any" || v === "none" || v === "changing" ? v : (Number(v) as IndexTier));
+            }}
+            disabled={!indexMembership}
+            className="text-sm border border-gray-300 rounded-lg px-2.5 py-1.5 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-400 disabled:opacity-50"
+          >
+            <option value="any">Any</option>
+            {INDEX_TIERS.map((t) => <option key={t} value={t}>In ASX {t}</option>)}
+            <option value="none">Outside ASX 300</option>
+            <option value="changing">Joining / leaving</option>
           </select>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
@@ -558,6 +633,9 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
               <Th label="3Y TR" col="tr3y" title="Total return over 3 years: price change plus dividends reinvested (franking credits not included)" className="hidden md:table-cell text-right" />
               <Th label="5Y TR" col="tr5y" title="Total return over 5 years: price change plus dividends reinvested (franking credits not included)" className="hidden md:table-cell text-right" />
               <th className="hidden md:table-cell px-3 py-3 text-center text-xs font-semibold text-gray-500 uppercase tracking-wide" title="QAV over time — click for the full history">Trend</th>
+              {/* S&P/ASX index, narrowest only (Doug's index rebalance study,
+                  2026-12-19). Reference, like Trend: not part of the score. */}
+              <Th label="Index" col="index" title="Narrowest S&P/ASX index the stock is in (ASX 20 is also in the 50, 100, 200 and 300), from the index funds' holdings. Arrows mark announced rebalance changes." className="hidden md:table-cell text-center" />
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-100">
@@ -672,10 +750,13 @@ export function StockTable({ stocks, showAll, filterSentiment, onChangeFilterSen
                     <td className="hidden md:table-cell px-3 py-3 text-center">
                       <QavSparkline code={stock.Code} points={history?.[stock.Code]} />
                     </td>
+                    <td className="hidden md:table-cell px-3 py-3 text-center">
+                      <IndexCell m={indexMembership} code={stock.Code} />
+                    </td>
                   </tr>
                   {isExpanded && (
                     <tr key={`${stock.Code}-expand`} className="bg-indigo-50 border-b border-indigo-100">
-                      <td colSpan={19} className="px-6 py-4">
+                      <td colSpan={20} className="px-6 py-4">
                         <ScoreBreakdown stock={stock} borrowingRate={borrowingRate} phase2Loaded={phase2Loaded} />
                       </td>
                     </tr>
