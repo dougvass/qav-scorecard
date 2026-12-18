@@ -121,6 +121,7 @@ import {
   Lock,
   Cloud,
   Download,
+  LineChart,
 } from "lucide-react";
 import { exportScorecard } from "@/lib/export-xlsx";
 import { IndexMembership, loadIndexMembership, saveIndexMembership } from "@/lib/index-membership";
@@ -2647,6 +2648,16 @@ export default function HomePage() {
             >
               <BarChart2 className="w-4 h-4" />
               ETFs &amp; LICs
+            </Link>
+            {/* Statistics & data trends: the index rebalance study and QAV at
+                four moments (Doug, 2026-12-19). */}
+            <Link
+              href="/stats"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border transition-colors text-gray-600 border-gray-300 hover:bg-gray-50"
+              title="Index rebalance study, and the QAV score at buys, price peaks, 20% pullbacks and 3PTL sells"
+            >
+              <LineChart className="w-4 h-4" />
+              Statistics
             </Link>
             {/* Phase 2 — opens in new tab so the CSV session is not lost */}
             <Link

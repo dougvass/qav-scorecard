@@ -7,8 +7,6 @@ import { PHASE2_STORAGE_KEY, Phase2Entry, StoredPhase2 } from "@/lib/phase2-stor
 import { MARKET_STORAGE_KEY, MarketData, StoredMarket, isOrdinaryCode, isOlderList, listingCodes } from "@/lib/market-index";
 import { loadMarket, saveMarket } from "@/lib/market-storage";
 import { setSynced, removeSynced, authStatus, pushKey } from "@/lib/server-store";
-import { loadLocalHistory, fetchServerHistory, mergeSeries, type HistorySeries } from "@/lib/history-storage";
-import { QavSparkline } from "@/components/qav-sparkline";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -81,11 +79,6 @@ export default function Phase2Page() {
   const [held, setHeld] = useState<Set<string>>(new Set());
   const [error, setError]         = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  // QAV over time, per code — the scorecard's own record, read from this
-  // browser's copy of it. Doug, 2026-11-15: the trend "I don't feel is
-  // providing much value" on the stock list — "even better track it on the
-  // phase 2 records sheet". It is drawn here beside each Phase 2 record.
-  const [history, setHistory] = useState<HistorySeries>({});
 
   // Load from localStorage on mount
   useEffect(() => {
@@ -93,13 +86,6 @@ export default function Phase2Page() {
       const raw = localStorage.getItem(PHASE2_STORAGE_KEY);
       if (raw) setStored(JSON.parse(raw) as StoredPhase2);
     } catch { /* ignore corrupt storage */ }
-    const local = loadLocalHistory()?.data ?? {};
-    setHistory(local);
-    // The browser keeps only the last month (lib/history-storage LOCAL_DAYS);
-    // the trend beside each record is drawn from the server's full history.
-    void fetchServerHistory().then((server) => {
-      if (server?.configured) setHistory(mergeSeries(local, server.data));
-    });
     setMarket(loadMarket());
     setInStockDoctor(storedCodes("qav_csv_v1"));
     setHeld(storedCodes("qav_holdings_v1"));
@@ -323,7 +309,6 @@ export default function Phase2Page() {
                     <th className="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">Code</th>
                     <th className="px-4 py-3 text-center text-xs font-semibold text-gray-500 uppercase tracking-wide">PE Hi/Lo</th>
                     <th className="px-4 py-3 text-center text-xs font-semibold text-gray-500 uppercase tracking-wide">Equity Inc</th>
-                    <th className="px-4 py-3 text-center text-xs font-semibold text-gray-500 uppercase tracking-wide" title="QAV score over time, as recorded by the scorecard each day it is run — click for the full history">QAV trend</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
@@ -345,9 +330,6 @@ export default function Phase2Page() {
                         </td>
                         <td className={`px-4 py-2.5 text-center font-mono text-sm ${pe.cls}`}>{pe.text}</td>
                         <td className={`px-4 py-2.5 text-center font-mono text-sm ${eq.cls}`}>{eq.text}</td>
-                        <td className="px-4 py-2.5 text-center">
-                          <QavSparkline code={code} points={history[code]} />
-                        </td>
                       </tr>
                     );
                   })}
